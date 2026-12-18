@@ -1,0 +1,3816 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <title>文件／SOP／合約／Excel 差異比對工具 (Diff Studio)</title>
+
+  <!-- Tailwind CSS (v3.4 CDN) -->
+  <script src="https://cdn.tailwindcss.com"></script>
+
+  <!-- 固定版本 CDN 函式庫 -->
+  <!-- Word (.docx) 解析: mammoth.js 1.6.0 -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.6.0/mammoth.browser.min.js"></script>
+  <!-- PDF (.pdf) 解析: pdf.js 3.11.174 -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+  <!-- Excel (.xlsx, .xls) 解析與匯出: SheetJS xlsx 0.18.5 -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+  <!-- 差異比對引擎: jsdiff 5.2.0 -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jsdiff/5.2.0/diff.min.js"></script>
+
+  <style>
+    /* =========================================
+       設計系統變數與基礎版面鎖定 (Zero Clipping / Zero Page Scroll)
+       ========================================= */
+    :root {
+      --bg-canvas: #f1f5f9;
+      --grid-line: rgba(100, 116, 139, 0.065);
+      --del-bg: #fff1f2;
+      --del-gutter: #ffe4e6;
+      --del-text: #9f1239;
+      --del-char-bg: #fecdd3;
+      --add-bg: #ecfdf5;
+      --add-gutter: #d1fae5;
+      --add-text: #065f46;
+      --add-char-bg: #a7f3d0;
+      --mod-bg: #fffbeb;
+      --mod-border: #fcd34d;
+      --focus-accent: #4f46e5;
+      --diff-font-size: 13px;
+      --diff-line-height: 1.65;
+    }
+
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      height: 100%;
+      height: 100dvh;
+      max-height: 100dvh;
+      width: 100%;
+      margin: 0;
+      padding: 0;
+      overflow: hidden;
+      overscroll-behavior: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+
+    body {
+      font-family: "Inter", "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", sans-serif;
+      background-color: var(--bg-canvas);
+      background-image:
+        linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
+        linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
+      background-size: 24px 24px;
+      color: #0f172a;
+    }
+
+    /* 差異檢視等寬混排字體 */
+    .diff-font {
+      font-family: "JetBrains Mono", "Fira Code", "Noto Sans TC", "Microsoft JhengHei", monospace;
+      font-size: var(--diff-font-size);
+      line-height: var(--diff-line-height);
+    }
+
+    .diff-text-cell {
+      overflow-wrap: anywhere;
+      word-break: normal;
+      white-space: pre-wrap;
+    }
+
+    .diff-nowrap .diff-text-cell {
+      white-space: pre;
+      overflow-wrap: normal;
+      word-break: normal;
+    }
+
+    /* 差異色彩樣式 */
+    .diff-cell-del {
+      background-color: var(--del-bg);
+      color: var(--del-text);
+    }
+    .diff-gutter-del {
+      background-color: var(--del-gutter);
+      color: #e11d48;
+    }
+    .diff-cell-add {
+      background-color: var(--add-bg);
+      color: var(--add-text);
+    }
+    .diff-gutter-add {
+      background-color: var(--add-gutter);
+      color: #059669;
+    }
+    .diff-cell-mod {
+      background-color: var(--mod-bg);
+      color: #92400e;
+    }
+    .diff-cell-empty {
+      background-color: #f8fafc;
+      background-image: repeating-linear-gradient(
+        -45deg,
+        transparent,
+        transparent 6px,
+        rgba(148, 163, 184, 0.085) 6px,
+        rgba(148, 163, 184, 0.085) 12px
+      );
+    }
+
+    .diff-char-del {
+      background-color: var(--del-char-bg);
+      color: #881337;
+      border-radius: 3px;
+      padding: 0 2px;
+      font-weight: 600;
+      text-decoration: line-through;
+      text-decoration-color: rgba(159, 18, 57, 0.5);
+    }
+    .diff-char-add {
+      background-color: var(--add-char-bg);
+      color: #064e3b;
+      border-radius: 3px;
+      padding: 0 2px;
+      font-weight: 600;
+    }
+
+    /* 當前焦點差異區塊（使用 inset box-shadow 確保框線永不被裁切） */
+    .hunk-active {
+      box-shadow: inset 3px 0 0 var(--focus-accent), inset 0 1px 0 rgba(79, 70, 229, 0.3), inset 0 -1px 0 rgba(79, 70, 229, 0.3);
+      position: relative;
+      z-index: 2;
+    }
+    tr.hunk-active td {
+      box-shadow: inset 0 1.5px 0 rgba(79, 70, 229, 0.45), inset 0 -1.5px 0 rgba(79, 70, 229, 0.45);
+    }
+    tr.hunk-active td:first-child {
+      box-shadow: inset 3px 0 0 var(--focus-accent), inset 0 1.5px 0 rgba(79, 70, 229, 0.45), inset 0 -1.5px 0 rgba(79, 70, 229, 0.45);
+    }
+
+    /* Excel 表格固定表頭與左側主鍵欄 */
+    .excel-table {
+      border-collapse: separate;
+      border-spacing: 0;
+      width: 100%;
+    }
+    .excel-table th {
+      position: sticky;
+      top: 0;
+      z-index: 15;
+    }
+    .excel-sticky-col {
+      position: sticky;
+      left: 0;
+      z-index: 10;
+    }
+    .excel-table thead th.excel-sticky-col {
+      z-index: 25;
+    }
+
+    /* 搜尋關鍵字高亮 */
+    mark.diff-search-hit {
+      background-color: #fde047;
+      color: #1e293b;
+      border-radius: 2px;
+      padding: 0 1px;
+    }
+    mark.diff-search-hit.search-hit-active {
+      background-color: #f97316;
+      color: #ffffff;
+      box-shadow: 0 0 0 1px #ea580c;
+    }
+
+    /* 拖曳區高亮 */
+    .drop-active {
+      border-color: #4f46e5 !important;
+      background-color: #eef2ff !important;
+    }
+
+    /* 隱藏橫向滑動列捲軸但保持觸控滑動 */
+    .no-scrollbar::-webkit-scrollbar {
+      display: none;
+    }
+    .no-scrollbar {
+      -ms-overflow-style: none;
+      scrollbar-width: none;
+    }
+
+    /* 精緻捲軸 */
+    .custom-scroll::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    .custom-scroll::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    .custom-scroll::-webkit-scrollbar-thumb {
+      background: #cbd5e1;
+      border-radius: 9999px;
+    }
+    .custom-scroll::-webkit-scrollbar-thumb:hover {
+      background: #94a3b8;
+    }
+
+    /* 手機版底部安全區間 */
+    .mobile-safe-bottom {
+      padding-bottom: env(safe-area-inset-bottom, 0px);
+    }
+
+    /* 極矮桌面視窗 (<560px) 容錯允許捲動，避免擠壓 */
+    @media (min-width: 768px) and (max-height: 559px) {
+      html, body {
+        height: auto;
+        max-height: none;
+        overflow-y: auto;
+      }
+    }
+
+    /* =========================================
+       列印專用樣式 (@media print) - 乾淨 A4 橫式報告
+       ========================================= */
+    @media print {
+      @page {
+        size: A4 landscape;
+        margin: 10mm;
+      }
+      html, body {
+        height: auto !important;
+        max-height: none !important;
+        overflow: visible !important;
+        background: #ffffff !important;
+        background-image: none !important;
+        color: #0f172a !important;
+        -webkit-print-color-adjust: exact !important;
+        print-color-adjust: exact !important;
+      }
+      .no-print {
+        display: none !important;
+      }
+      .print-only {
+        display: block !important;
+      }
+      main, #section-diff-wrapper, #section-diff {
+        display: block !important;
+        height: auto !important;
+        max-height: none !important;
+        overflow: visible !important;
+        padding: 0 !important;
+        margin: 0 !important;
+        box-shadow: none !important;
+        border-radius: 0 !important;
+      }
+      #section-diff {
+        border: 1px solid #cbd5e1 !important;
+      }
+      .diff-scroll-pane {
+        height: auto !important;
+        max-height: none !important;
+        overflow: visible !important;
+      }
+      .diff-row-item, .excel-table tr {
+        break-inside: avoid;
+        page-break-inside: avoid;
+      }
+      .excel-table th, .excel-sticky-col {
+        position: static !important;
+      }
+      .diff-font {
+        font-size: 10.5px !important;
+        line-height: 1.45 !important;
+      }
+      .hunk-active, tr.hunk-active td {
+        box-shadow: none !important;
+      }
+      #diff-minimap {
+        display: none !important;
+      }
+    }
+  </style>
+</head>
+
+<body class="flex flex-col antialiased selection:bg-indigo-100 selection:text-indigo-900">
+
+  <!-- =========================================
+       1. 頂部標題列 (Header) - 單行精簡無斷行裁切
+       ========================================= -->
+  <header class="no-print shrink-0 z-30 bg-white/95 backdrop-blur-md border-b border-slate-200 shadow-sm">
+    <div class="max-w-[1680px] mx-auto px-3 sm:px-5 h-12 md:h-14 flex items-center justify-between gap-2">
+      <!-- 品牌與標題 -->
+      <div class="flex items-center gap-2.5 min-w-0">
+        <div class="w-8 h-8 md:w-9 md:h-9 rounded-xl bg-gradient-to-br from-slate-800 to-indigo-700 text-white flex items-center justify-center shadow-sm shrink-0">
+          <svg class="w-4 h-4 md:w-5 md:h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+          </svg>
+        </div>
+        <div class="min-w-0">
+          <div class="flex items-center gap-1.5 sm:gap-2">
+            <h1 class="text-sm md:text-base font-bold text-slate-900 tracking-tight truncate">
+              <span class="hidden sm:inline">文件／SOP／合約／Excel 差異比對</span>
+              <span class="sm:hidden">文件差異比對</span>
+            </h1>
+            <button id="btn-offline-info" type="button" title="100% 本機離線解析與比對，檔案絕不上傳伺服器" class="inline-flex items-center gap-1 px-1.5 sm:px-2 py-0.5 rounded-full text-[10px] sm:text-[11px] font-medium bg-emerald-50 text-emerald-700 border border-emerald-200 shrink-0 hover:bg-emerald-100 transition cursor-pointer">
+              <svg class="w-3 h-3" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
+              </svg>
+              <span class="hidden sm:inline">100% 本機離線・不上傳</span>
+              <span class="sm:hidden">離線</span>
+            </button>
+          </div>
+          <p class="text-[11px] text-slate-500 hidden lg:block leading-tight mt-0.5">支援 Word (.docx)、PDF、Excel (.xlsx/.xls/.csv) 多工作表主鍵對齊、數值差額計算與繁中字元級高亮</p>
+        </div>
+      </div>
+
+      <!-- 右側操作列 -->
+      <div class="flex items-center gap-1.5 shrink-0">
+        <!-- 載入範例選單 -->
+        <div class="relative" id="sample-menu-wrapper">
+          <button id="btn-sample-menu" type="button" class="h-8 inline-flex items-center gap-1.5 px-2.5 md:px-3 rounded-lg text-xs font-medium bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 transition cursor-pointer">
+            <svg class="w-3.5 h-3.5 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M19.428 15.428a2 2 0 00-1.022-.547l-2.387-.477a6 6 0 00-3.86.517l-.318.158a6 6 0 01-3.86.517L6.05 15.21a2 2 0 00-1.806.547M8 4h8l-1 1v5.172a2 2 0 00.586 1.414l5 5c1.26 1.26.367 3.414-1.415 3.414H4.828c-1.782 0-2.674-2.154-1.414-3.414l5-5A2 2 0 009 10.172V5L8 4z" />
+            </svg>
+            <span>範例</span>
+            <svg class="w-3 h-3 opacity-70" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7" />
+            </svg>
+          </button>
+          <div id="sample-dropdown" class="hidden absolute right-0 mt-1.5 w-72 bg-white rounded-xl border border-slate-200 shadow-xl py-1.5 z-50">
+            <div class="px-3 py-1 text-[11px] font-semibold text-slate-400">快速載入實務情境範例</div>
+            <button type="button" data-sample="inventory" class="sample-item-btn w-full text-left px-3 py-2 hover:bg-emerald-50/70 flex items-start gap-2.5 transition cursor-pointer">
+              <span class="w-2 h-2 rounded-full bg-emerald-500 mt-1.5 shrink-0"></span>
+              <div>
+                <div class="text-xs font-semibold text-slate-800 flex items-center gap-1.5">
+                  <span>藥品採購清冊（Excel 多工作表）</span>
+                  <span class="px-1.5 py-0.2 rounded text-[10px] font-bold bg-emerald-100 text-emerald-700">表格模式</span>
+                </div>
+                <div class="text-[11px] text-slate-500">主鍵對齊、調序容錯、健保價差額與雙工作表</div>
+              </div>
+            </button>
+            <button type="button" data-sample="sop" class="sample-item-btn w-full text-left px-3 py-2 hover:bg-slate-50 flex items-start gap-2.5 transition cursor-pointer">
+              <span class="w-2 h-2 rounded-full bg-sky-500 mt-1.5 shrink-0"></span>
+              <div>
+                <div class="text-xs font-semibold text-slate-800">藥局高警訊藥品 SOP 改版</div>
+                <div class="text-[11px] text-slate-500">v2.1 → v2.2 雙重核對與劑量修訂</div>
+              </div>
+            </button>
+            <button type="button" data-sample="contract" class="sample-item-btn w-full text-left px-3 py-2 hover:bg-slate-50 flex items-start gap-2.5 transition cursor-pointer">
+              <span class="w-2 h-2 rounded-full bg-indigo-500 mt-1.5 shrink-0"></span>
+              <div>
+                <div class="text-xs font-semibold text-slate-800">系統維護合約條款修訂</div>
+                <div class="text-[11px] text-slate-500">初稿 → 法務版 SLA 與保密條款</div>
+              </div>
+            </button>
+          </div>
+        </div>
+
+        <button id="btn-swap" type="button" title="互換原版本 A 與新版本 B" class="h-8 inline-flex items-center gap-1 px-2 md:px-2.5 rounded-lg text-xs font-medium bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 transition cursor-pointer">
+          <svg class="w-3.5 h-3.5 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M8 7h12m0 0l-4-4m4 4l-4 4m0 6H4m0 0l4 4m-4-4l4-4" />
+          </svg>
+          <span class="hidden sm:inline">A/B 互換</span>
+        </button>
+
+        <button id="btn-clear-all" type="button" title="清空全部內容" class="h-8 inline-flex items-center gap-1 px-2 md:px-2.5 rounded-lg text-xs font-medium bg-white hover:bg-rose-50 hover:text-rose-700 hover:border-rose-300 text-slate-600 border border-slate-300 transition cursor-pointer">
+          <svg class="w-3.5 h-3.5 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M19 7l-.867 12.142A2 2 0 0116.138 21H7.862a2 2 0 01-1.995-1.858L5 7m5 4v6m4-6v6m1-10V4a1 1 0 00-1-1h-4a1 1 0 00-1 1v3M4 7h16" />
+          </svg>
+          <span class="hidden sm:inline">清空</span>
+        </button>
+
+        <button id="btn-shortcuts" type="button" title="鍵盤快捷鍵說明" class="hidden lg:inline-flex h-8 w-8 items-center justify-center rounded-lg text-xs font-bold bg-slate-100 hover:bg-slate-200 text-slate-600 border border-slate-200 transition cursor-pointer">?</button>
+      </div>
+    </div>
+  </header>
+
+  <!-- 列印專用頁首 -->
+  <div class="print-only hidden mb-4 pb-3 border-b-2 border-slate-800">
+    <div class="flex justify-between items-end">
+      <div>
+        <h2 class="text-xl font-bold text-slate-900">文件／Excel 差異比對審閱報告</h2>
+        <p class="text-xs text-slate-600 mt-1" id="print-meta-files">原版本 A vs 新版本 B</p>
+      </div>
+      <div class="text-right text-xs text-slate-600">
+        <div id="print-meta-time"></div>
+        <div id="print-meta-stats" class="font-semibold text-slate-800 mt-0.5"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- =========================================
+       2. 主工作區 (Main Workbench - 一頁式無外層捲軸)
+       ========================================= -->
+  <main class="flex-1 min-h-0 max-w-[1680px] w-full mx-auto p-2.5 sm:p-4 flex flex-col gap-2.5 md:gap-3 overflow-hidden">
+
+    <!-- -----------------------------------------
+         SECTION A: 檔案與文字輸入區
+         ----------------------------------------- -->
+    <section id="section-input" class="no-print flex-1 md:flex-none min-h-0 flex flex-col bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden transition-all">
+      <!-- 頂部控制條 -->
+      <div class="shrink-0 px-3 sm:px-4 py-2 bg-slate-50/95 border-b border-slate-200 flex items-center justify-between gap-2">
+        <!-- 手機版：原版本 A / 新版本 B 切換膠囊 -->
+        <div class="flex md:hidden items-center bg-slate-200/80 p-0.5 rounded-xl flex-1">
+          <button id="mobile-side-a" type="button" class="flex-1 h-8 rounded-lg text-xs font-semibold bg-white text-slate-900 shadow-sm flex items-center justify-center gap-1.5 transition cursor-pointer">
+            <span class="w-2 h-2 rounded-full bg-rose-500 shrink-0"></span>
+            <span>原版本 A</span>
+            <span id="mobile-lines-a" class="text-[10px] font-medium text-slate-400">0行</span>
+          </button>
+          <button id="mobile-side-b" type="button" class="flex-1 h-8 rounded-lg text-xs font-medium text-slate-600 flex items-center justify-center gap-1.5 transition cursor-pointer">
+            <span class="w-2 h-2 rounded-full bg-emerald-500 shrink-0"></span>
+            <span>新版本 B</span>
+            <span id="mobile-lines-b" class="text-[10px] font-medium text-slate-400">0行</span>
+          </button>
+        </div>
+
+        <!-- 桌機版：步驟標題與 PDF 選項 -->
+        <div class="hidden md:flex items-center gap-3 min-w-0">
+          <span class="inline-flex items-center gap-1.5 text-xs font-bold tracking-wide text-slate-700">
+            <span class="w-5 h-5 rounded-md bg-slate-800 text-white text-[11px] flex items-center justify-center">1</span>
+            載入或貼上比對內容
+          </span>
+          <span class="text-xs text-slate-400 hidden lg:inline">上傳 .xlsx/.xls/.csv 自動啟用多工作表 Excel 儲存格比對；一次拖曳 2 檔自動載入 A 與 B</span>
+          <label class="inline-flex items-center gap-1.5 text-xs text-slate-600 cursor-pointer select-none ml-1 shrink-0">
+            <input type="checkbox" data-opt="keepPdfPageMarkers" class="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500" checked>
+            <span>PDF 保留頁碼</span>
+          </label>
+        </div>
+
+        <!-- 桌機收合按鈕 -->
+        <button id="btn-toggle-input" type="button" class="hidden md:inline-flex items-center gap-1.5 text-xs font-medium text-slate-600 hover:text-slate-900 px-2.5 py-1 rounded-lg hover:bg-slate-200/70 transition cursor-pointer shrink-0">
+          <span id="toggle-input-label">收合輸入區</span>
+          <svg id="toggle-input-icon" class="w-4 h-4 transition-transform duration-200" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M5 15l7-7 7 7" />
+          </svg>
+        </button>
+      </div>
+
+      <!-- 雙欄輸入容器 -->
+      <div id="input-grid" class="flex-1 min-h-0 p-2.5 sm:p-3.5 grid grid-cols-1 md:grid-cols-2 gap-3 overflow-hidden">
+        <!-- 原版本 A -->
+        <div id="input-card-a" class="flex flex-col min-h-0 gap-2">
+          <div class="shrink-0 flex items-center justify-between gap-2">
+            <div class="flex items-center gap-1.5 min-w-0">
+              <span class="w-2.5 h-2.5 rounded-full bg-rose-500 shrink-0"></span>
+              <span class="text-xs sm:text-sm font-bold text-slate-800 shrink-0">原版本 A</span>
+              <span id="meta-a" class="hidden text-[11px] text-slate-600 bg-slate-100 border border-slate-200 px-2 py-0.5 rounded-md truncate max-w-[130px] sm:max-w-[190px]"></span>
+              <span id="badge-wb-a" class="hidden text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded shrink-0">XLSX</span>
+              <span id="count-a" class="hidden sm:inline text-[11px] text-slate-400 tabular-nums shrink-0">0 行・0 字</span>
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <select id="encoding-a" title="純文字／CSV 檔案編碼（切換後自動重解）" class="h-7 text-[11px] bg-white border border-slate-300 rounded-lg px-1.5 text-slate-600 focus:outline-none focus:border-indigo-500">
+                <option value="utf-8">UTF-8</option>
+                <option value="big5">Big5</option>
+              </select>
+              <button type="button" data-paste="A" title="從剪貼簿貼上" class="h-7 px-2 rounded-lg text-[11px] font-medium bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 transition cursor-pointer">貼上</button>
+              <button type="button" data-clear="A" title="清空此欄" class="h-7 px-2 rounded-lg text-[11px] font-medium bg-white hover:bg-rose-50 hover:text-rose-600 text-slate-500 border border-slate-200 transition cursor-pointer">清除</button>
+              <label for="file-a" class="h-7 inline-flex items-center gap-1 px-2.5 rounded-lg text-[11px] font-medium bg-slate-800 hover:bg-slate-700 text-white cursor-pointer transition">
+                <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12" />
+                </svg>
+                <span>上傳</span>
+              </label>
+              <input id="file-a" type="file" class="hidden" accept=".xlsx,.xls,.csv,.tsv,.docx,.doc,.pdf,.txt,.md,.json,.html,.xml,.log">
+            </div>
+          </div>
+
+          <div id="dropzone-a" class="flex-1 min-h-0 md:h-[136px] md:flex-none relative rounded-xl border-2 border-dashed border-slate-300 bg-slate-50/60 focus-within:border-indigo-500 focus-within:bg-white transition-colors flex flex-col">
+            <textarea id="textarea-a" placeholder="拖曳 .xlsx / .xls / .csv / .docx / .pdf / .txt 至此，或直接從 Excel 複製貼上表格／文字..." class="flex-1 min-h-0 w-full p-2.5 sm:p-3 bg-transparent text-xs sm:text-[13px] text-slate-800 placeholder:text-slate-400 focus:outline-none resize-none diff-font custom-scroll rounded-xl"></textarea>
+            <div id="loading-a" class="hidden absolute inset-0 rounded-xl bg-white/90 backdrop-blur-sm flex flex-col items-center justify-center gap-2 z-10">
+              <svg class="w-5 h-5 text-indigo-600 animate-spin" fill="none" viewBox="0 0 24 24">
+                <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path>
+              </svg>
+              <span id="loading-text-a" class="text-xs font-medium text-slate-700">正在本機解析檔案...</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- 新版本 B -->
+        <div id="input-card-b" class="hidden md:flex flex-col min-h-0 gap-2">
+          <div class="shrink-0 flex items-center justify-between gap-2">
+            <div class="flex items-center gap-1.5 min-w-0">
+              <span class="w-2.5 h-2.5 rounded-full bg-emerald-500 shrink-0"></span>
+              <span class="text-xs sm:text-sm font-bold text-slate-800 shrink-0">新版本 B</span>
+              <span id="meta-b" class="hidden text-[11px] text-slate-600 bg-slate-100 border border-slate-200 px-2 py-0.5 rounded-md truncate max-w-[130px] sm:max-w-[190px]"></span>
+              <span id="badge-wb-b" class="hidden text-[10px] font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 rounded shrink-0">XLSX</span>
+              <span id="count-b" class="hidden sm:inline text-[11px] text-slate-400 tabular-nums shrink-0">0 行・0 字</span>
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <select id="encoding-b" title="純文字／CSV 檔案編碼（切換後自動重解）" class="h-7 text-[11px] bg-white border border-slate-300 rounded-lg px-1.5 text-slate-600 focus:outline-none focus:border-indigo-500">
+                <option value="utf-8">UTF-8</option>
+                <option value="big5">Big5</option>
+              </select>
+              <button type="button" data-paste="B" title="從剪貼簿貼上" class="h-7 px-2 rounded-lg text-[11px] font-medium bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 transition cursor-pointer">貼上</button>
+              <button type="button" data-clear="B" title="清空此欄" class="h-7 px-2 rounded-lg text-[11px] font-medium bg-white hover:bg-rose-50 hover:text-rose-600 text-slate-500 border border-slate-200 transition cursor-pointer">清除</button>
+              <label for="file-b" class="h-7 inline-flex items-center gap-1 px-2.5 rounded-lg text-[11px] font-medium bg-slate-800 hover:bg-slate-700 text-white cursor-pointer transition">
+                <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12" />
+                </svg>
+                <span>上傳</span>
+              </label>
+              <input id="file-b" type="file" class="hidden" accept=".xlsx,.xls,.csv,.tsv,.docx,.doc,.pdf,.txt,.md,.json,.html,.xml,.log">
+            </div>
+          </div>
+
+          <div id="dropzone-b" class="flex-1 min-h-0 md:h-[136px] md:flex-none relative rounded-xl border-2 border-dashed border-slate-300 bg-slate-50/60 focus-within:border-indigo-500 focus-within:bg-white transition-colors flex flex-col">
+            <textarea id="textarea-b" placeholder="拖曳 .xlsx / .xls / .csv / .docx / .pdf / .txt 至此，或直接從 Excel 複製貼上表格／文字..." class="flex-1 min-h-0 w-full p-2.5 sm:p-3 bg-transparent text-xs sm:text-[13px] text-slate-800 placeholder:text-slate-400 focus:outline-none resize-none diff-font custom-scroll rounded-xl"></textarea>
+            <div id="loading-b" class="hidden absolute inset-0 rounded-xl bg-white/90 backdrop-blur-sm flex flex-col items-center justify-center gap-2 z-10">
+              <svg class="w-5 h-5 text-indigo-600 animate-spin" fill="none" viewBox="0 0 24 24">
+                <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4"></circle>
+                <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"></path>
+              </svg>
+              <span id="loading-text-b" class="text-xs font-medium text-slate-700">正在本機解析檔案...</span>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- 手機版輸入區底部快捷行動列 -->
+      <div class="md:hidden shrink-0 px-3 py-2 bg-slate-50 border-t border-slate-200 flex items-center justify-between gap-2">
+        <div id="mobile-input-status" class="text-[11px] text-slate-600 truncate">請輸入或上傳兩版文件</div>
+        <button id="btn-mobile-go-diff" type="button" class="shrink-0 h-8 px-3.5 rounded-lg text-xs font-semibold bg-indigo-600 hover:bg-indigo-700 text-white shadow-sm inline-flex items-center gap-1 transition cursor-pointer">
+          <span>檢視比對</span>
+          <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7" />
+          </svg>
+        </button>
+      </div>
+    </section>
+
+    <!-- -----------------------------------------
+         SECTION B: 統計儀表板、模式切換、搜尋與工具控制列
+         ----------------------------------------- -->
+    <section id="section-controls" class="no-print shrink-0 bg-white rounded-2xl border border-slate-200 shadow-sm px-3 sm:px-4 py-2 flex flex-col gap-2">
+      <!-- 上排：統計 KPI + 模式/匯出 -->
+      <div class="flex items-center justify-between gap-2 flex-wrap">
+        <!-- KPI 統計膠囊 -->
+        <div class="flex items-center gap-1.5 flex-wrap">
+          <div class="h-7 inline-flex items-center gap-1 px-2 sm:px-2.5 rounded-lg bg-slate-100 border border-slate-200 text-xs">
+            <span class="text-slate-500 hidden xs:inline">相似度</span>
+            <span id="stat-similarity" class="font-bold text-slate-900 tabular-nums">--%</span>
+          </div>
+          <div class="h-7 inline-flex items-center gap-1 px-2 rounded-lg bg-indigo-50 border border-indigo-200/80 text-xs">
+            <span id="stat-hunks-label" class="text-indigo-700 hidden sm:inline">變更</span>
+            <span id="stat-hunks" class="font-bold text-indigo-800 tabular-nums">0</span>
+            <span class="text-indigo-600 sm:hidden text-[11px]">筆</span>
+          </div>
+          <div class="h-7 inline-flex items-center gap-1 px-1.5 sm:px-2 rounded-lg bg-emerald-50 border border-emerald-200/80 text-xs">
+            <span id="stat-added" class="font-bold text-emerald-700 tabular-nums">+0</span>
+          </div>
+          <div class="h-7 inline-flex items-center gap-1 px-1.5 sm:px-2 rounded-lg bg-rose-50 border border-rose-200/80 text-xs">
+            <span id="stat-removed" class="font-bold text-rose-700 tabular-nums">-0</span>
+          </div>
+          <div class="h-7 inline-flex items-center gap-1 px-1.5 sm:px-2 rounded-lg bg-amber-50 border border-amber-200/80 text-xs">
+            <span id="stat-modified" class="font-bold text-amber-700 tabular-nums">~0</span>
+          </div>
+          <div id="stat-cells-pill" class="hidden sm:inline-flex h-7 items-center gap-1 px-2 rounded-lg bg-violet-50 border border-violet-200/80 text-xs text-violet-700">
+            <span>異動格</span>
+            <span id="stat-cells" class="font-bold text-violet-800 tabular-nums">0</span>
+          </div>
+          <div id="stat-reviewed-pill" class="hidden sm:inline-flex h-7 items-center gap-1 px-2 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-600">
+            <svg class="w-3.5 h-3.5 text-emerald-600" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7" />
+            </svg>
+            <span id="stat-reviewed" class="font-bold text-slate-800 tabular-nums">0/0</span>
+          </div>
+        </div>
+
+        <!-- 桌機匯出動作群組 -->
+        <div class="hidden md:flex items-center gap-1.5">
+          <button id="btn-export-xlsx-desktop" type="button" data-action="export-xlsx" class="hidden h-8 inline-flex items-center gap-1.5 px-2.5 rounded-lg text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm transition cursor-pointer">
+            <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M3 10h18M3 14h18m-9-4v8m-7 0h14a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z" />
+            </svg>
+            <span>匯出 Excel (.xlsx)</span>
+          </button>
+          <button type="button" data-action="copy-summary" class="h-8 inline-flex items-center gap-1.5 px-2.5 rounded-lg text-xs font-medium bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 transition cursor-pointer">
+            <svg class="w-3.5 h-3.5 text-slate-500" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M8 5H6a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2v-1M8 5a2 2 0 002 2h2a2 2 0 002-2M8 5a2 2 0 012-2h2a2 2 0 012 2" />
+            </svg>
+            <span>複製摘要</span>
+          </button>
+          <button type="button" data-action="export-md" class="h-8 inline-flex items-center gap-1.5 px-2.5 rounded-lg text-xs font-medium bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 transition cursor-pointer">
+            <span>匯出 MD</span>
+          </button>
+          <button type="button" data-action="export-html" class="h-8 inline-flex items-center gap-1.5 px-2.5 rounded-lg text-xs font-medium bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 transition cursor-pointer">
+            <span>下載 HTML</span>
+          </button>
+          <button type="button" data-action="print" class="h-8 inline-flex items-center gap-1.5 px-3 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-white transition cursor-pointer">
+            <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M17 17h2a2 2 0 002-2v-4a2 2 0 00-2-2H5a2 2 0 00-2 2v4a2 2 0 002 2h2m2 4h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2zm8-12V5a2 2 0 00-2-2H9a2 2 0 00-2 2v4h10z" />
+            </svg>
+            <span>列印 / PDF</span>
+          </button>
+        </div>
+
+        <!-- 手機版右側：文字模式/表格模式 + 子檢視微型切換 -->
+        <div class="flex md:hidden items-center gap-1 ml-auto">
+          <div class="inline-flex rounded-lg bg-slate-100 p-0.5 border border-slate-200">
+            <button type="button" data-engine="text" class="engine-btn px-1.5 py-0.5 rounded-md text-[11px] font-medium transition cursor-pointer">文字</button>
+            <button type="button" data-engine="excel" class="engine-btn px-1.5 py-0.5 rounded-md text-[11px] font-medium transition cursor-pointer">表格</button>
+          </div>
+          <!-- 文字子檢視：整合/並排 -->
+          <div id="mobile-text-view-switch" class="inline-flex rounded-lg bg-slate-100 p-0.5 border border-slate-200">
+            <button type="button" data-view-mode="unified" class="view-mode-btn px-1.5 py-0.5 rounded-md text-[11px] font-semibold transition cursor-pointer">整合</button>
+            <button type="button" data-view-mode="side" class="view-mode-btn px-1.5 py-0.5 rounded-md text-[11px] font-medium transition cursor-pointer">並排</button>
+          </div>
+          <!-- Excel 子檢視：卡片/橫表 -->
+          <div id="mobile-excel-view-switch" class="hidden inline-flex rounded-lg bg-emerald-50 p-0.5 border border-emerald-200">
+            <button type="button" data-excel-layout="cards" class="excel-layout-btn px-1.5 py-0.5 rounded-md text-[11px] font-semibold transition cursor-pointer">卡片</button>
+            <button type="button" data-excel-layout="table" class="excel-layout-btn px-1.5 py-0.5 rounded-md text-[11px] font-medium transition cursor-pointer">試算表</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- 下排：引擎/檢視控制、搜尋列、差異跳轉 -->
+      <div class="pt-2 border-t border-slate-100 flex items-center justify-between gap-1.5 sm:gap-2 flex-nowrap sm:flex-wrap">
+        <!-- 左側控制群組 -->
+        <div class="flex items-center gap-1.5 sm:gap-2 flex-1 sm:flex-none min-w-0">
+          <!-- 桌機引擎切換 (文字 vs Excel 表格) -->
+          <div class="hidden md:inline-flex rounded-lg bg-slate-100 p-0.5 border border-slate-200 shrink-0">
+            <button type="button" data-engine="text" class="engine-btn px-2.5 py-1 rounded-md text-xs font-semibold transition cursor-pointer">文字比對</button>
+            <button type="button" data-engine="excel" class="engine-btn inline-flex items-center gap-1 px-2.5 py-1 rounded-md text-xs font-medium transition cursor-pointer">
+              <svg class="w-3.5 h-3.5 text-emerald-600" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M3 10h18M3 14h18m-9-4v8m-7 0h14a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z" />
+              </svg>
+              <span>Excel 表格</span>
+            </button>
+          </div>
+
+          <!-- 桌機文字檢視切換 (僅文字模式顯示) -->
+          <div id="desktop-text-view-switch" class="hidden md:inline-flex rounded-lg bg-slate-100 p-0.5 border border-slate-200 shrink-0">
+            <button type="button" data-view-mode="side" class="view-mode-btn px-2.5 py-1 rounded-md text-xs font-semibold transition cursor-pointer">雙欄並排</button>
+            <button type="button" data-view-mode="unified" class="view-mode-btn px-2.5 py-1 rounded-md text-xs font-medium transition cursor-pointer">單欄整合</button>
+          </div>
+
+          <!-- 僅顯示差異快捷膠囊 -->
+          <button id="btn-only-diffs-chip" type="button" class="h-7 md:h-8 inline-flex items-center gap-1 sm:gap-1.5 px-2 sm:px-2.5 rounded-lg text-[11px] md:text-xs font-medium bg-slate-100 text-slate-700 border border-slate-200 hover:bg-slate-200/70 transition cursor-pointer shrink-0 whitespace-nowrap">
+            <span id="dot-only-diffs" class="w-1.5 h-1.5 sm:w-2 sm:h-2 rounded-full bg-slate-400"></span>
+            <span>僅差異</span>
+          </button>
+
+          <!-- 桌機防噪與顯示設定下拉面板 -->
+          <div class="relative hidden md:block" id="settings-popover-wrapper">
+            <button id="btn-settings-popover" type="button" class="h-8 inline-flex items-center gap-1.5 px-2.5 rounded-lg text-xs font-medium bg-white hover:bg-slate-50 text-slate-700 border border-slate-300 transition cursor-pointer">
+              <svg class="w-3.5 h-3.5 text-slate-500" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M12 6V4m0 2a2 2 0 100 4m0-4a2 2 0 110 4m-6 8a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4m6 6v10m6-2a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4" />
+              </svg>
+              <span>防噪與顯示</span>
+              <span id="active-filter-badge" class="hidden px-1.5 py-0.2 rounded-full text-[10px] font-bold bg-indigo-600 text-white">0</span>
+            </button>
+
+            <div id="settings-popover" class="hidden absolute left-0 mt-1.5 w-76 bg-white rounded-xl border border-slate-200 shadow-xl p-3 z-50 space-y-2.5">
+              <div class="text-[11px] font-bold text-slate-400 uppercase tracking-wider">防噪比對規則</div>
+              <label class="flex items-start gap-2 text-xs text-slate-700 cursor-pointer select-none">
+                <input type="checkbox" data-opt="ignoreWhitespace" class="mt-0.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500">
+                <span><strong>忽略空白與縮排</strong><span class="block text-[11px] text-slate-400">略過多餘空格與 Tab 差異</span></span>
+              </label>
+              <label class="flex items-start gap-2 text-xs text-slate-700 cursor-pointer select-none">
+                <input type="checkbox" data-opt="ignoreCaseAndSpace" class="mt-0.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500">
+                <span><strong>忽略大小寫與全形空白</strong><span class="block text-[11px] text-slate-400">統一英數大小寫與全/半形空格</span></span>
+              </label>
+              <label class="flex items-start gap-2 text-xs text-slate-700 cursor-pointer select-none">
+                <input type="checkbox" data-opt="ignorePunctuation" class="mt-0.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500">
+                <span><strong>忽略標點符號差異</strong><span class="block text-[11px] text-slate-400">略過全半形逗號、句號與括號差異</span></span>
+              </label>
+              <label class="flex items-start gap-2 text-xs text-slate-700 cursor-pointer select-none">
+                <input type="checkbox" data-opt="normalizePdf" class="mt-0.5 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500">
+                <span><strong>跨格式段落正規化</strong><span class="block text-[11px] text-slate-400">自動縫合 PDF 換行斷裂的句子</span></span>
+              </label>
+
+              <div class="pt-2 border-t border-slate-100 space-y-2">
+                <div class="text-[11px] font-bold text-emerald-600 uppercase tracking-wider">Excel 表格比對專屬</div>
+                <label class="flex items-start gap-2 text-xs text-slate-700 cursor-pointer select-none">
+                  <input type="checkbox" data-opt="ignoreNumFormat" class="mt-0.5 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500" checked>
+                  <span><strong>忽略數值格式差異</strong><span class="block text-[11px] text-slate-400">將 54、54.0 與 1,200、1200 視為相同</span></span>
+                </label>
+                <label class="flex items-start gap-2 text-xs text-slate-700 cursor-pointer select-none">
+                  <input type="checkbox" data-opt="showNumDelta" class="mt-0.5 rounded border-slate-300 text-emerald-600 focus:ring-emerald-500" checked>
+                  <span><strong>顯示數值差額與幅度 (%)</strong><span class="block text-[11px] text-slate-400">自動計算單價／庫存等數值增減量</span></span>
+                </label>
+              </div>
+
+              <div class="pt-2 border-t border-slate-100 space-y-2">
+                <div class="text-[11px] font-bold text-slate-400 uppercase tracking-wider">閱讀排版</div>
+                <label class="flex items-center gap-2 text-xs text-slate-700 cursor-pointer select-none">
+                  <input type="checkbox" data-opt="wordWrap" class="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500" checked>
+                  <span>文字模式自動換行</span>
+                </label>
+                <div class="flex items-center justify-between pt-1">
+                  <span class="text-xs text-slate-600">字體大小</span>
+                  <div class="inline-flex rounded-lg bg-slate-100 p-0.5 border border-slate-200">
+                    <button type="button" data-font-size="sm" class="font-size-btn px-2 py-0.5 rounded text-[11px] font-medium cursor-pointer">小</button>
+                    <button type="button" data-font-size="md" class="font-size-btn px-2 py-0.5 rounded text-[11px] font-semibold bg-white shadow-sm cursor-pointer">中</button>
+                    <button type="button" data-font-size="lg" class="font-size-btn px-2 py-0.5 rounded text-[11px] font-medium cursor-pointer">大</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- 差異內關鍵字搜尋 -->
+          <div class="flex items-center h-7 md:h-8 bg-slate-50 border border-slate-300 rounded-lg px-2 gap-1 focus-within:border-indigo-500 focus-within:bg-white transition flex-1 min-w-[96px] sm:flex-none sm:w-[190px]">
+            <svg class="w-3.5 h-3.5 text-slate-400 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
+            </svg>
+            <input id="diff-search-input" type="text" placeholder="搜尋關鍵字..." class="w-full min-w-0 bg-transparent text-[11px] md:text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none">
+            <span id="search-match-count" class="hidden text-[10px] font-semibold text-indigo-600 tabular-nums shrink-0">0/0</span>
+            <button id="btn-search-next" type="button" title="下一個相符項目" class="hidden p-0.5 text-slate-500 hover:text-indigo-700 cursor-pointer shrink-0">
+              <svg class="w-3 h-3" fill="none" stroke="currentColor" stroke-width="2.4" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7" />
+              </svg>
+            </button>
+            <button id="btn-search-clear" type="button" title="清除搜尋" class="hidden p-0.5 text-slate-400 hover:text-slate-700 cursor-pointer shrink-0">
+              <svg class="w-3 h-3" fill="none" stroke="currentColor" stroke-width="2.4" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" />
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <!-- 右側：差異跳轉與桌機側欄切換 -->
+        <div class="flex items-center gap-1.5 shrink-0">
+          <div class="inline-flex items-center h-7 md:h-8 bg-slate-100 rounded-lg border border-slate-200 p-0.5">
+            <button id="btn-prev-hunk" type="button" title="上一處差異 (Alt+↑)" class="h-6 md:h-7 w-6 md:w-7 flex items-center justify-center rounded-md hover:bg-white text-slate-700 disabled:opacity-35 transition cursor-pointer">
+              <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M15 19l-7-7 7-7" />
+              </svg>
+            </button>
+            <span id="hunk-indicator" class="px-1.5 md:px-2 text-[11px] md:text-xs font-semibold text-slate-700 tabular-nums whitespace-nowrap">0 / 0</span>
+            <button id="btn-next-hunk" type="button" title="下一處差異 (Alt+↓)" class="h-6 md:h-7 w-6 md:w-7 flex items-center justify-center rounded-md hover:bg-white text-slate-700 disabled:opacity-35 transition cursor-pointer">
+              <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M9 5l7 7-7 7" />
+              </svg>
+            </button>
+          </div>
+
+          <button id="btn-toggle-sidebar" type="button" class="hidden md:inline-flex h-8 items-center gap-1.5 px-2.5 rounded-lg text-xs font-medium bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 transition cursor-pointer">
+            <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M4 6h16M4 12h16M4 18h7" />
+            </svg>
+            <span>變更清單</span>
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- -----------------------------------------
+         SECTION C: 比對結果畫布 + 快速變更清單側欄
+         ----------------------------------------- -->
+    <section id="section-diff-wrapper" class="flex-1 min-h-0 flex gap-3 overflow-hidden">
+      <!-- 主比對視窗 -->
+      <div id="section-diff" class="flex-1 min-w-0 min-h-0 flex flex-col bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+        <!-- 文字模式：雙欄標題列 -->
+        <div id="diff-header-side" class="shrink-0 grid grid-cols-2 border-b border-slate-200 bg-slate-50 text-xs font-bold text-slate-700">
+          <div class="px-3 py-2 border-r border-slate-200 flex items-center justify-between gap-2 min-w-0">
+            <div class="flex items-center gap-1.5 min-w-0">
+              <span class="w-2 h-2 rounded-full bg-rose-500 shrink-0"></span>
+              <span class="truncate" id="diff-title-a">原版本 A</span>
+            </div>
+            <span class="hidden sm:inline text-[10px] font-medium text-rose-700 bg-rose-50 px-1.5 py-0.5 rounded border border-rose-200/70 shrink-0">刪除／原內容</span>
+          </div>
+          <div class="px-3 py-2 flex items-center justify-between gap-2 min-w-0">
+            <div class="flex items-center gap-1.5 min-w-0">
+              <span class="w-2 h-2 rounded-full bg-emerald-500 shrink-0"></span>
+              <span class="truncate" id="diff-title-b">新版本 B</span>
+            </div>
+            <span class="hidden sm:inline text-[10px] font-medium text-emerald-700 bg-emerald-50 px-1.5 py-0.5 rounded border border-emerald-200/70 shrink-0">新增／新內容</span>
+          </div>
+        </div>
+
+        <!-- 文字模式：單欄標題列 -->
+        <div id="diff-header-unified" class="hidden shrink-0 px-3 py-2 border-b border-slate-200 bg-slate-50 text-xs font-bold text-slate-700 flex items-center justify-between gap-2">
+          <span class="truncate">單欄整合檢視 (Unified Diff)</span>
+          <span class="text-[11px] font-normal text-slate-500 shrink-0">原行｜新行</span>
+        </div>
+
+        <!-- Excel 模式專屬工具條 (工作表分頁 + 主鍵對齊 + 標題列 + 僅異動欄) -->
+        <div id="diff-header-excel" class="hidden shrink-0 border-b border-slate-200 bg-slate-50/95">
+          <!-- 工作表分頁膠囊列 -->
+          <div class="px-2.5 sm:px-3 pt-2 pb-1.5 flex items-center gap-1.5 overflow-x-auto no-scrollbar border-b border-slate-200/70" id="excel-sheet-tabs"></div>
+          <!-- 主鍵與欄位控制列 -->
+          <div class="px-2.5 sm:px-3 py-1.5 flex items-center justify-between gap-1.5 flex-wrap">
+            <div class="flex items-center gap-1.5 flex-wrap min-w-0">
+              <label class="inline-flex items-center gap-1 text-[11px] text-slate-600">
+                <span class="font-semibold text-slate-700 shrink-0">對齊鍵</span>
+                <select id="excel-key-select" class="h-6 text-[11px] bg-white border border-slate-300 rounded-md px-1.5 text-slate-800 focus:outline-none focus:border-indigo-500 max-w-[125px] sm:max-w-[160px]">
+                  <option value="__AUTO__">自動偵測主鍵</option>
+                  <option value="__INDEX__">依列號對齊</option>
+                </select>
+              </label>
+              <label class="inline-flex items-center gap-1 text-[11px] text-slate-600">
+                <span class="font-semibold text-slate-700 shrink-0 hidden sm:inline">標題列</span>
+                <select id="excel-header-select" class="h-6 text-[11px] bg-white border border-slate-300 rounded-md px-1.5 text-slate-800 focus:outline-none focus:border-indigo-500">
+                  <option value="0">第 1 列標題</option>
+                  <option value="1">第 2 列標題</option>
+                  <option value="2">第 3 列標題</option>
+                  <option value="-1">無標題列</option>
+                </select>
+              </label>
+              <button id="btn-excel-only-cols" type="button" class="h-6 inline-flex items-center gap-1 px-2 rounded-md text-[11px] font-medium bg-white text-slate-700 border border-slate-300 hover:bg-slate-100 transition cursor-pointer shrink-0">
+                <span id="dot-only-cols" class="w-1.5 h-1.5 rounded-full bg-slate-400"></span>
+                <span>僅異動欄</span>
+              </button>
+            </div>
+            <div id="excel-sheet-meta" class="hidden sm:flex items-center gap-2 text-[11px] text-slate-500 shrink-0"></div>
+          </div>
+        </div>
+
+        <!-- 比對內容與右側 Minimap 容器 -->
+        <div class="flex-1 min-h-0 flex relative overflow-hidden">
+          <div id="diff-viewport" class="diff-scroll-pane flex-1 min-w-0 h-full overflow-y-auto overflow-x-auto custom-scroll">
+            <!-- 初始空狀態由 JS 渲染 -->
+          </div>
+          <!-- 差異位置縮略導覽條 (Minimap) -->
+          <div id="diff-minimap" title="點擊快速跳轉差異位置" class="no-print hidden shrink-0 w-2.5 sm:w-3 bg-slate-50 border-l border-slate-200 relative cursor-pointer select-none"></div>
+        </div>
+      </div>
+
+      <!-- 快速變更清單 (桌機右側欄 / 手機獨立分頁) -->
+      <aside id="section-changes" class="no-print hidden md:flex flex-col flex-1 md:flex-none md:w-80 min-h-0 shrink-0 bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+        <!-- 標題與篩選 -->
+        <div class="shrink-0 px-3 py-2.5 bg-slate-50 border-b border-slate-200 space-y-2">
+          <div class="flex items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
+              <span class="text-xs font-bold text-slate-800">快速變更清單</span>
+              <span id="sidebar-count" class="text-[11px] font-bold px-2 py-0.5 rounded-full bg-slate-200 text-slate-700 tabular-nums">0</span>
+            </div>
+            <div class="flex items-center gap-2">
+              <span id="sidebar-reviewed-text" class="text-[11px] font-medium text-emerald-700 tabular-nums">已審閱 0/0</span>
+              <button id="btn-close-sidebar" type="button" title="隱藏側欄" class="hidden md:inline-flex text-slate-400 hover:text-slate-700 p-1 rounded-md cursor-pointer">
+                <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" />
+                </svg>
+              </button>
+            </div>
+          </div>
+
+          <!-- 類型篩選膠囊 -->
+          <div class="grid grid-cols-4 gap-1 bg-slate-200/70 p-0.5 rounded-lg">
+            <button type="button" data-hunk-filter="all" class="hunk-filter-btn py-1 rounded-md text-[11px] font-semibold bg-white text-slate-800 shadow-sm cursor-pointer">全部</button>
+            <button type="button" data-hunk-filter="mod" class="hunk-filter-btn py-1 rounded-md text-[11px] font-medium text-slate-600 hover:text-slate-900 cursor-pointer">修改</button>
+            <button type="button" data-hunk-filter="add" class="hunk-filter-btn py-1 rounded-md text-[11px] font-medium text-slate-600 hover:text-slate-900 cursor-pointer">新增</button>
+            <button type="button" data-hunk-filter="del" class="hunk-filter-btn py-1 rounded-md text-[11px] font-medium text-slate-600 hover:text-slate-900 cursor-pointer">刪除</button>
+          </div>
+        </div>
+
+        <!-- 變更項目清單 -->
+        <div id="changes-list" class="flex-1 min-h-0 overflow-y-auto custom-scroll p-2 space-y-1.5">
+          <div class="py-12 text-center text-xs text-slate-400">尚無差異紀錄</div>
+        </div>
+      </aside>
+    </section>
+
+    <!-- -----------------------------------------
+         SECTION D: 手機版專屬一頁式「設定與匯出」分頁 (<768px)
+         ----------------------------------------- -->
+    <section id="section-mobile-tools" class="no-print hidden md:hidden flex-1 min-h-0 flex-col gap-2.5 overflow-hidden">
+      <!-- 卡片 1：防噪與顯示設定 -->
+      <div class="flex-1 min-h-0 bg-white rounded-2xl border border-slate-200 shadow-sm p-3 flex flex-col gap-2 overflow-hidden">
+        <div class="shrink-0 text-xs font-bold text-slate-800 flex items-center justify-between pb-2 border-b border-slate-100">
+          <span>防噪與排版設定</span>
+          <div class="inline-flex rounded-lg bg-slate-100 p-0.5 border border-slate-200">
+            <button type="button" data-font-size="sm" class="font-size-btn px-2 py-0.5 rounded text-[11px] font-medium cursor-pointer">小</button>
+            <button type="button" data-font-size="md" class="font-size-btn px-2 py-0.5 rounded text-[11px] font-semibold bg-white shadow-sm cursor-pointer">中</button>
+            <button type="button" data-font-size="lg" class="font-size-btn px-2 py-0.5 rounded text-[11px] font-medium cursor-pointer">大</button>
+          </div>
+        </div>
+
+        <div class="grid grid-cols-2 gap-1.5 content-start">
+          <label class="flex items-center justify-between gap-1.5 px-2.5 py-2 rounded-xl bg-emerald-50/70 border border-emerald-200/70 text-[11px] font-medium text-slate-700 cursor-pointer">
+            <span class="truncate">忽略數值格式</span>
+            <input type="checkbox" data-opt="ignoreNumFormat" class="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 shrink-0" checked>
+          </label>
+          <label class="flex items-center justify-between gap-1.5 px-2.5 py-2 rounded-xl bg-emerald-50/70 border border-emerald-200/70 text-[11px] font-medium text-slate-700 cursor-pointer">
+            <span class="truncate">顯示數值差額 %</span>
+            <input type="checkbox" data-opt="showNumDelta" class="rounded border-slate-300 text-emerald-600 focus:ring-emerald-500 shrink-0" checked>
+          </label>
+          <label class="flex items-center justify-between gap-1.5 px-2.5 py-2 rounded-xl bg-slate-50 border border-slate-200/70 text-[11px] font-medium text-slate-700 cursor-pointer">
+            <span class="truncate">忽略空白與縮排</span>
+            <input type="checkbox" data-opt="ignoreWhitespace" class="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 shrink-0">
+          </label>
+          <label class="flex items-center justify-between gap-1.5 px-2.5 py-2 rounded-xl bg-slate-50 border border-slate-200/70 text-[11px] font-medium text-slate-700 cursor-pointer">
+            <span class="truncate">忽略大小寫全形</span>
+            <input type="checkbox" data-opt="ignoreCaseAndSpace" class="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 shrink-0">
+          </label>
+          <label class="flex items-center justify-between gap-1.5 px-2.5 py-2 rounded-xl bg-slate-50 border border-slate-200/70 text-[11px] font-medium text-slate-700 cursor-pointer">
+            <span class="truncate">忽略標點符號</span>
+            <input type="checkbox" data-opt="ignorePunctuation" class="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 shrink-0">
+          </label>
+          <label class="flex items-center justify-between gap-1.5 px-2.5 py-2 rounded-xl bg-slate-50 border border-slate-200/70 text-[11px] font-medium text-slate-700 cursor-pointer">
+            <span class="truncate">縫合 PDF 斷行</span>
+            <input type="checkbox" data-opt="normalizePdf" class="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 shrink-0">
+          </label>
+          <label class="flex items-center justify-between gap-1.5 px-2.5 py-2 rounded-xl bg-slate-50 border border-slate-200/70 text-[11px] font-medium text-slate-700 cursor-pointer">
+            <span class="truncate">PDF 保留頁碼</span>
+            <input type="checkbox" data-opt="keepPdfPageMarkers" class="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 shrink-0" checked>
+          </label>
+          <label class="flex items-center justify-between gap-1.5 px-2.5 py-2 rounded-xl bg-slate-50 border border-slate-200/70 text-[11px] font-medium text-slate-700 cursor-pointer">
+            <span class="truncate">文字自動換行</span>
+            <input type="checkbox" data-opt="wordWrap" class="rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 shrink-0" checked>
+          </label>
+        </div>
+
+        <div class="mt-auto shrink-0 pt-2 border-t border-slate-100 flex items-center gap-1.5 text-[11px] text-emerald-700">
+          <svg class="w-3.5 h-3.5 shrink-0" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
+          </svg>
+          <span class="truncate">100% 本機離線解析比對，檔案絕不上傳雲端</span>
+        </div>
+      </div>
+
+      <!-- 卡片 2：匯出與報告動作 -->
+      <div class="shrink-0 bg-white rounded-2xl border border-slate-200 shadow-sm p-3 space-y-2">
+        <div class="text-xs font-bold text-slate-800">匯出與分享審閱報告</div>
+        <button id="btn-export-xlsx-mobile" type="button" data-action="export-xlsx" class="hidden w-full h-9 inline-flex items-center justify-center gap-1.5 rounded-xl text-xs font-semibold bg-emerald-600 hover:bg-emerald-700 text-white shadow-sm transition cursor-pointer">
+          <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M3 10h18M3 14h18m-9-4v8m-7 0h14a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z" />
+          </svg>
+          <span>匯出 Excel 異動報告 (.xlsx)</span>
+        </button>
+        <div class="grid grid-cols-2 gap-2">
+          <button type="button" data-action="copy-summary" class="h-9 inline-flex items-center justify-center gap-1.5 rounded-xl text-xs font-semibold bg-slate-50 hover:bg-slate-100 text-slate-800 border border-slate-200 transition cursor-pointer">
+            <svg class="w-3.5 h-3.5 text-indigo-600" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M8 5H6a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2v-1M8 5a2 2 0 002 2h2a2 2 0 002-2M8 5a2 2 0 012-2h2a2 2 0 012 2" />
+            </svg>
+            <span>複製修改摘要</span>
+          </button>
+          <button type="button" data-action="export-md" class="h-9 inline-flex items-center justify-center gap-1.5 rounded-xl text-xs font-semibold bg-slate-50 hover:bg-slate-100 text-slate-800 border border-slate-200 transition cursor-pointer">
+            <svg class="w-3.5 h-3.5 text-sky-600" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M7 21h10a2 2 0 002-2V9.414a1 1 0 00-.293-.707l-5.414-5.414A1 1 0 0012.586 3H7a2 2 0 00-2 2v14a2 2 0 002 2z" />
+            </svg>
+            <span>匯出 Markdown</span>
+          </button>
+          <button type="button" data-action="export-html" class="h-9 inline-flex items-center justify-center gap-1.5 rounded-xl text-xs font-semibold bg-slate-50 hover:bg-slate-100 text-slate-800 border border-slate-200 transition cursor-pointer">
+            <svg class="w-3.5 h-3.5 text-emerald-600" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-4l-4 4m0 0l-4-4m4 4V4" />
+            </svg>
+            <span>下載 HTML 報告</span>
+          </button>
+          <button type="button" data-action="print" class="h-9 inline-flex items-center justify-center gap-1.5 rounded-xl text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-white transition cursor-pointer">
+            <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M17 17h2a2 2 0 002-2v-4a2 2 0 00-2-2H5a2 2 0 00-2 2v4a2 2 0 002 2h2m2 4h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2zm8-12V5a2 2 0 00-2-2H9a2 2 0 00-2 2v4h10z" />
+            </svg>
+            <span>列印 / 存 PDF</span>
+          </button>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- =========================================
+       3. 手機版固定底部導覽列 (<768px)
+       ========================================= -->
+  <nav class="no-print md:hidden shrink-0 z-40 bg-white border-t border-slate-200 shadow-[0_-2px_10px_rgba(15,23,42,0.05)] mobile-safe-bottom">
+    <div class="grid grid-cols-4 h-14">
+      <button type="button" data-mobile-tab="input" class="mobile-tab-btn flex flex-col items-center justify-center gap-0.5 text-indigo-700 font-semibold border-t-2 border-indigo-600 transition cursor-pointer">
+        <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12" />
+        </svg>
+        <span class="text-[11px]">檔案輸入</span>
+      </button>
+      <button type="button" data-mobile-tab="diff" class="mobile-tab-btn flex flex-col items-center justify-center gap-0.5 text-slate-500 border-t-2 border-transparent transition cursor-pointer">
+        <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M9 17V7m0 10a2 2 0 01-2 2H5a2 2 0 01-2-2V7a2 2 0 012-2h2a2 2 0 012 2m0 10a2 2 0 002 2h2a2 2 0 002-2M9 7a2 2 0 012-2h2a2 2 0 012 2m0 10V7" />
+        </svg>
+        <span class="text-[11px]">比對結果</span>
+      </button>
+      <button type="button" data-mobile-tab="changes" class="mobile-tab-btn relative flex flex-col items-center justify-center gap-0.5 text-slate-500 border-t-2 border-transparent transition cursor-pointer">
+        <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M4 6h16M4 12h16M4 18h7" />
+        </svg>
+        <span class="text-[11px]">變更清單</span>
+        <span id="mobile-badge" class="hidden absolute top-1 right-4 min-w-[18px] h-[18px] px-1 rounded-full bg-rose-500 text-white text-[10px] font-bold flex items-center justify-center">0</span>
+      </button>
+      <button type="button" data-mobile-tab="tools" class="mobile-tab-btn flex flex-col items-center justify-center gap-0.5 text-slate-500 border-t-2 border-transparent transition cursor-pointer">
+        <svg class="w-5 h-5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+          <path stroke-linecap="round" stroke-linejoin="round" d="M12 6V4m0 2a2 2 0 100 4m0-4a2 2 0 110 4m-6 8a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4m6 6v10m6-2a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4" />
+        </svg>
+        <span class="text-[11px]">設定匯出</span>
+      </button>
+    </div>
+  </nav>
+
+  <!-- 鍵盤快捷鍵說明視窗 -->
+  <div id="shortcuts-modal" class="no-print hidden fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-sm w-full p-5 space-y-4">
+      <div class="flex items-center justify-between">
+        <h3 class="text-sm font-bold text-slate-900">鍵盤快捷鍵</h3>
+        <button id="btn-close-shortcuts" type="button" class="text-slate-400 hover:text-slate-700 p-1 rounded-lg cursor-pointer">
+          <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M6 18L18 6M6 6l12 12" />
+          </svg>
+        </button>
+      </div>
+      <div class="space-y-2 text-xs text-slate-700">
+        <div class="flex items-center justify-between py-1 border-b border-slate-100">
+          <span>跳至下一處差異</span>
+          <kbd class="px-2 py-0.5 rounded bg-slate-100 border border-slate-300 font-mono text-[11px]">Alt + ↓</kbd>
+        </div>
+        <div class="flex items-center justify-between py-1 border-b border-slate-100">
+          <span>跳至上一處差異</span>
+          <kbd class="px-2 py-0.5 rounded bg-slate-100 border border-slate-300 font-mono text-[11px]">Alt + ↑</kbd>
+        </div>
+        <div class="flex items-center justify-between py-1 border-b border-slate-100">
+          <span>聚焦比對內容搜尋</span>
+          <kbd class="px-2 py-0.5 rounded bg-slate-100 border border-slate-300 font-mono text-[11px]">Ctrl + K</kbd>
+        </div>
+        <div class="flex items-center justify-between py-1">
+          <span>關閉視窗／清除搜尋</span>
+          <kbd class="px-2 py-0.5 rounded bg-slate-100 border border-slate-300 font-mono text-[11px]">Esc</kbd>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast 通知容器 -->
+  <div id="toast-container" class="no-print fixed top-14 md:top-16 right-3 sm:right-4 z-50 flex flex-col gap-2 max-w-xs sm:max-w-sm w-[calc(100%-1.5rem)] pointer-events-none"></div>
+
+  <!-- =========================================
+       4. 核心應用程式邏輯 (Text Diff + Excel Diff Studio)
+       ========================================= -->
+  <script>
+    (function () {
+      'use strict';
+
+      if (window.pdfjsLib) {
+        pdfjsLib.GlobalWorkerOptions.workerSrc =
+          'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
+      }
+
+      const isInitialMobile = window.innerWidth < 768;
+
+      // =========================================
+      // 狀態管理 (Single Source of Truth)
+      // =========================================
+      const state = {
+        compareEngine: 'text', // 'text' | 'excel'
+        textA: '',
+        textB: '',
+        workbookA: null, // { sheets: [{ name, rows: string[][] }] }
+        workbookB: null,
+        fileNameA: '原版本 A (手動輸入)',
+        fileNameB: '新版本 B (手動輸入)',
+        fileObjA: null,
+        fileObjB: null,
+        hasFileA: false,
+        hasFileB: false,
+        // 顯示與防噪設定
+        viewMode: isInitialMobile ? 'unified' : 'side',
+        onlyDiffs: false,
+        ignoreWhitespace: false,
+        ignoreCaseAndSpace: false,
+        ignorePunctuation: false,
+        normalizePdf: false,
+        keepPdfPageMarkers: true,
+        ignoreNumFormat: true,
+        showNumDelta: true,
+        wordWrap: true,
+        fontSize: 'md',
+        inputCollapsed: false,
+        sidebarOpen: true,
+        mobileTab: 'input',
+        mobileInputSide: 'A',
+        hunkFilter: 'all',
+        searchQuery: '',
+        searchHits: [],
+        searchHitIdx: -1,
+        // 文字比對結果
+        rows: [],
+        hunks: [],
+        expandedGroups: new Set(),
+        reviewedKeys: new Set(), // 跨模式通用的審閱鍵集合
+        currentHunkIdx: -1,
+        stats: { similarity: 100, hunks: 0, added: 0, removed: 0, modified: 0, cellChanges: 0 },
+        // Excel 表格比對專屬狀態
+        excel: {
+          activeSheet: '',
+          headerRowIdx: 0,
+          keyColName: '__AUTO__',
+          onlyChangedCols: false,
+          mobileLayout: 'cards', // 'cards' | 'table'
+          sheetsDiff: [] // [{ name, status, columns, rows, hunks, stats, detectedKey }]
+        }
+      };
+
+      const el = {
+        textareaA: document.getElementById('textarea-a'),
+        textareaB: document.getElementById('textarea-b'),
+        fileA: document.getElementById('file-a'),
+        fileB: document.getElementById('file-b'),
+        dropA: document.getElementById('dropzone-a'),
+        dropB: document.getElementById('dropzone-b'),
+        loadingA: document.getElementById('loading-a'),
+        loadingB: document.getElementById('loading-b'),
+        loadingTextA: document.getElementById('loading-text-a'),
+        loadingTextB: document.getElementById('loading-text-b'),
+        metaA: document.getElementById('meta-a'),
+        metaB: document.getElementById('meta-b'),
+        badgeWbA: document.getElementById('badge-wb-a'),
+        badgeWbB: document.getElementById('badge-wb-b'),
+        countA: document.getElementById('count-a'),
+        countB: document.getElementById('count-b'),
+        mobileLinesA: document.getElementById('mobile-lines-a'),
+        mobileLinesB: document.getElementById('mobile-lines-b'),
+        mobileSideA: document.getElementById('mobile-side-a'),
+        mobileSideB: document.getElementById('mobile-side-b'),
+        mobileInputStatus: document.getElementById('mobile-input-status'),
+        inputCardA: document.getElementById('input-card-a'),
+        inputCardB: document.getElementById('input-card-b'),
+        encodingA: document.getElementById('encoding-a'),
+        encodingB: document.getElementById('encoding-b'),
+        diffTitleA: document.getElementById('diff-title-a'),
+        diffTitleB: document.getElementById('diff-title-b'),
+        diffViewport: document.getElementById('diff-viewport'),
+        diffMinimap: document.getElementById('diff-minimap'),
+        diffHeaderSide: document.getElementById('diff-header-side'),
+        diffHeaderUnified: document.getElementById('diff-header-unified'),
+        diffHeaderExcel: document.getElementById('diff-header-excel'),
+        excelSheetTabs: document.getElementById('excel-sheet-tabs'),
+        excelKeySelect: document.getElementById('excel-key-select'),
+        excelHeaderSelect: document.getElementById('excel-header-select'),
+        excelSheetMeta: document.getElementById('excel-sheet-meta'),
+        btnExcelOnlyCols: document.getElementById('btn-excel-only-cols'),
+        dotOnlyCols: document.getElementById('dot-only-cols'),
+        desktopTextViewSwitch: document.getElementById('desktop-text-view-switch'),
+        mobileTextViewSwitch: document.getElementById('mobile-text-view-switch'),
+        mobileExcelViewSwitch: document.getElementById('mobile-excel-view-switch'),
+        btnExportXlsxDesktop: document.getElementById('btn-export-xlsx-desktop'),
+        btnExportXlsxMobile: document.getElementById('btn-export-xlsx-mobile'),
+        changesList: document.getElementById('changes-list'),
+        sidebarCount: document.getElementById('sidebar-count'),
+        sidebarReviewedText: document.getElementById('sidebar-reviewed-text'),
+        mobileBadge: document.getElementById('mobile-badge'),
+        hunkIndicator: document.getElementById('hunk-indicator'),
+        statSimilarity: document.getElementById('stat-similarity'),
+        statHunks: document.getElementById('stat-hunks'),
+        statHunksLabel: document.getElementById('stat-hunks-label'),
+        statAdded: document.getElementById('stat-added'),
+        statRemoved: document.getElementById('stat-removed'),
+        statModified: document.getElementById('stat-modified'),
+        statCellsPill: document.getElementById('stat-cells-pill'),
+        statCells: document.getElementById('stat-cells'),
+        statReviewed: document.getElementById('stat-reviewed'),
+        activeFilterBadge: document.getElementById('active-filter-badge'),
+        sectionInput: document.getElementById('section-input'),
+        inputGrid: document.getElementById('input-grid'),
+        sectionControls: document.getElementById('section-controls'),
+        sectionDiffWrapper: document.getElementById('section-diff-wrapper'),
+        sectionDiff: document.getElementById('section-diff'),
+        sectionChanges: document.getElementById('section-changes'),
+        sectionMobileTools: document.getElementById('section-mobile-tools'),
+        searchInput: document.getElementById('diff-search-input'),
+        searchMatchCount: document.getElementById('search-match-count'),
+        btnSearchNext: document.getElementById('btn-search-next'),
+        btnSearchClear: document.getElementById('btn-search-clear'),
+        sampleDropdown: document.getElementById('sample-dropdown'),
+        settingsPopover: document.getElementById('settings-popover'),
+        shortcutsModal: document.getElementById('shortcuts-modal'),
+        toastContainer: document.getElementById('toast-container')
+      };
+
+      // =========================================
+      // 工具函式
+      // =========================================
+      function showToast(message, type = 'info') {
+        const colors = {
+          info: 'bg-slate-800 text-white border-slate-700',
+          success: 'bg-emerald-700 text-white border-emerald-600',
+          warning: 'bg-amber-600 text-white border-amber-500',
+          error: 'bg-rose-700 text-white border-rose-600'
+        };
+        const toast = document.createElement('div');
+        toast.className = `pointer-events-auto px-3.5 py-2.5 rounded-xl shadow-lg border text-xs font-medium flex items-start gap-2 transition-all duration-300 opacity-100 ${colors[type] || colors.info}`;
+        toast.innerHTML = `<span class="flex-1 leading-relaxed">${escapeHtml(message)}</span>`;
+        el.toastContainer.appendChild(toast);
+
+        setTimeout(() => {
+          toast.classList.add('opacity-0', '-translate-y-2');
+          setTimeout(() => toast.remove(), 280);
+        }, 3600);
+      }
+
+      function escapeHtml(str) {
+        if (str == null) return '';
+        return String(str)
+          .replace(/&/g, '&amp;')
+          .replace(/</g, '&lt;')
+          .replace(/>/g, '&gt;')
+          .replace(/"/g, '&quot;')
+          .replace(/'/g, '&#39;');
+      }
+
+      function formatBytes(bytes) {
+        if (bytes < 1024) return bytes + ' B';
+        if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB';
+        return (bytes / (1024 * 1024)).toFixed(2) + ' MB';
+      }
+
+      function debounce(fn, delay = 220) {
+        let timer = null;
+        return function (...args) {
+          clearTimeout(timer);
+          timer = setTimeout(() => fn.apply(this, args), delay);
+        };
+      }
+
+      function colIdxToLetter(idx) {
+        let s = '';
+        let n = idx + 1;
+        while (n > 0) {
+          const r = (n - 1) % 26;
+          s = String.fromCharCode(65 + r) + s;
+          n = Math.floor((n - 1) / 26);
+        }
+        return s;
+      }
+
+      function workbookToFlatText(wb) {
+        if (!wb || !wb.sheets) return '';
+        const out = [];
+        wb.sheets.forEach((sh) => {
+          out.push(`=== 工作表：${sh.name} ===`);
+          sh.rows.forEach((row) => {
+            if (row.some(c => String(c ?? '').trim() !== '')) {
+              out.push(row.map(c => String(c ?? '').replace(/\r?\n/g, ' ').trim()).join(' | '));
+            }
+          });
+          out.push('');
+        });
+        return out.join('\n').trim();
+      }
+
+      // 簡易且精準的 CSV/TSV/管線分隔文字 → 結構化 Workbook 轉換
+      function parseDelimitedLine(line, sep) {
+        if (sep !== ',') return line.split(sep).map(c => c.trim());
+        const res = [];
+        let cur = '';
+        let inQuotes = false;
+        for (let i = 0; i < line.length; i++) {
+          const ch = line[i];
+          if (ch === '"') {
+            if (inQuotes && line[i + 1] === '"') {
+              cur += '"';
+              i++;
+            } else {
+              inQuotes = !inQuotes;
+            }
+          } else if (ch === ',' && !inQuotes) {
+            res.push(cur.trim());
+            cur = '';
+          } else {
+            cur += ch;
+          }
+        }
+        res.push(cur.trim());
+        return res;
+      }
+
+      function parseTextToWorkbook(text, fallbackName = '工作表 1') {
+        const clean = String(text || '').replace(/\r\n/g, '\n').trim();
+        if (!clean) return { sheets: [{ name: fallbackName, rows: [] }] };
+
+        const rawLines = clean.split('\n');
+        const sheets = [];
+        let currentSheet = null;
+        let currentLines = [];
+
+        const flushSheet = () => {
+          if (currentLines.length === 0 && !currentSheet) return;
+          const nonEmpty = currentLines.filter(l => l.trim() !== '');
+          // 偵測分隔符：Tab > Pipe > Comma
+          let sep = '\t';
+          const sample = nonEmpty.slice(0, 8);
+          const tabScore = sample.reduce((a, l) => a + (l.split('\t').length - 1), 0);
+          const pipeScore = sample.reduce((a, l) => a + (l.split('|').length - 1), 0);
+          const commaScore = sample.reduce((a, l) => a + (l.split(',').length - 1), 0);
+          if (tabScore >= pipeScore && tabScore >= commaScore && tabScore > 0) sep = '\t';
+          else if (pipeScore >= commaScore && pipeScore > 0) sep = '|';
+          else if (commaScore > 0) sep = ',';
+          else sep = '\t';
+
+          const rows = nonEmpty.map(l => parseDelimitedLine(l, sep));
+          sheets.push({ name: currentSheet || fallbackName, rows });
+          currentLines = [];
+        };
+
+        for (const line of rawLines) {
+          const m = line.match(/^===\s*工作表[：:]\s*(.+?)\s*===$/);
+          if (m) {
+            flushSheet();
+            currentSheet = m[1].trim();
+          } else {
+            currentLines.push(line);
+          }
+        }
+        flushSheet();
+
+        return { sheets: sheets.length > 0 ? sheets : [{ name: fallbackName, rows: [] }] };
+      }
+
+      function updateInputCounts() {
+        const linesA = state.textA ? state.textA.replace(/\r\n/g, '\n').split('\n').length : 0;
+        const linesB = state.textB ? state.textB.replace(/\r\n/g, '\n').split('\n').length : 0;
+        el.countA.textContent = `${linesA} 行・${state.textA.length} 字`;
+        el.countB.textContent = `${linesB} 行・${state.textB.length} 字`;
+        el.mobileLinesA.textContent = `${linesA}行`;
+        el.mobileLinesB.textContent = `${linesB}行`;
+
+        if (!state.textA && !state.textB) {
+          el.mobileInputStatus.textContent = '請輸入或上傳兩版文件';
+        } else if (!state.textA || !state.textB) {
+          el.mobileInputStatus.textContent = state.textA ? '已載入 A，請再載入新版本 B' : '已載入 B，請再載入原版本 A';
+        } else {
+          const modeLabel = state.compareEngine === 'excel' ? 'Excel 表格' : '文字';
+          el.mobileInputStatus.textContent = `[${modeLabel}] 相似度 ${state.stats.similarity}%・共 ${state.stats.hunks} 筆變更`;
+        }
+      }
+
+      function updateMetaDisplay() {
+        if (state.hasFileA) {
+          el.metaA.classList.remove('hidden');
+          el.diffTitleA.textContent = `原版本 A：${state.fileNameA}`;
+        } else {
+          el.metaA.classList.add('hidden');
+          el.diffTitleA.textContent = '原版本 A';
+        }
+        if (state.hasFileB) {
+          el.metaB.classList.remove('hidden');
+          el.diffTitleB.textContent = `新版本 B：${state.fileNameB}`;
+        } else {
+          el.metaB.classList.add('hidden');
+          el.diffTitleB.textContent = '新版本 B';
+        }
+        el.badgeWbA.classList.toggle('hidden', !state.workbookA);
+        el.badgeWbB.classList.toggle('hidden', !state.workbookB);
+        if (state.workbookA) el.badgeWbA.textContent = `${state.workbookA.sheets.length}表`;
+        if (state.workbookB) el.badgeWbB.textContent = `${state.workbookB.sheets.length}表`;
+      }
+
+      // =========================================
+      // 多格式檔案解析引擎 (Client-side Only)
+      // =========================================
+      async function handleFileUpload(file, side, silent = false) {
+        if (!file) return;
+        const ext = file.name.split('.').pop().toLowerCase();
+        const loadingEl = side === 'A' ? el.loadingA : el.loadingB;
+        const loadingTextEl = side === 'A' ? el.loadingTextA : el.loadingTextB;
+        const encoding = side === 'A' ? el.encodingA.value : el.encodingB.value;
+
+        if (ext === 'doc') {
+          showToast('偵測到舊版 Word (.doc)。瀏覽器端僅支援 .docx，請先另存為 .docx 再上傳。', 'warning');
+          return;
+        }
+
+        loadingEl.classList.remove('hidden');
+        loadingTextEl.textContent = `正在本機解析 ${file.name}...`;
+
+        try {
+          let extractedText = '';
+          let parsedWorkbook = null;
+
+          if (ext === 'docx') {
+            extractedText = await parseDocx(file);
+          } else if (ext === 'pdf') {
+            extractedText = await parsePdf(file, (p, total) => {
+              loadingTextEl.textContent = `正在解析 PDF 第 ${p} / ${total} 頁...`;
+            });
+          } else if (ext === 'xlsx' || ext === 'xls') {
+            const res = await parseExcelStructured(file, encoding);
+            parsedWorkbook = res.workbook;
+            extractedText = res.flatText;
+          } else if (ext === 'csv' || ext === 'tsv') {
+            extractedText = await parsePlainText(file, encoding);
+            parsedWorkbook = parseTextToWorkbook(extractedText, file.name.replace(/\.[^.]+$/, ''));
+          } else {
+            extractedText = await parsePlainText(file, encoding);
+          }
+
+          if (side === 'A') {
+            state.textA = extractedText;
+            state.workbookA = parsedWorkbook;
+            state.fileNameA = file.name;
+            state.fileObjA = file;
+            state.hasFileA = true;
+            el.textareaA.value = extractedText;
+            el.metaA.textContent = `${file.name} (${formatBytes(file.size)})`;
+          } else {
+            state.textB = extractedText;
+            state.workbookB = parsedWorkbook;
+            state.fileNameB = file.name;
+            state.fileObjB = file;
+            state.hasFileB = true;
+            el.textareaB.value = extractedText;
+            el.metaB.textContent = `${file.name} (${formatBytes(file.size)})`;
+          }
+
+          // 若兩側皆為試算表，自動切入 Excel 表格比對模式
+          if (state.workbookA && state.workbookB) {
+            state.compareEngine = 'excel';
+            state.excel.activeSheet = '';
+            state.excel.keyColName = '__AUTO__';
+          } else if (!parsedWorkbook && state.compareEngine === 'excel' && !state.workbookA && !state.workbookB) {
+            state.compareEngine = 'text';
+          }
+
+          updateMetaDisplay();
+          syncEngineButtons();
+          if (!silent) {
+            const extra = parsedWorkbook ? `（共 ${parsedWorkbook.sheets.length} 個工作表）` : '';
+            showToast(`已成功載入「${file.name}」${extra}`, 'success');
+          }
+          runComparison();
+        } catch (err) {
+          console.error('File parse error:', err);
+          showToast(`解析「${file.name}」失敗：${err.message || '檔案格式損毀或不支援'}`, 'error');
+        } finally {
+          loadingEl.classList.add('hidden');
+        }
+      }
+
+      async function parseDocx(file) {
+        if (!window.mammoth) throw new Error('mammoth.js 尚未載入');
+        const arrayBuffer = await file.arrayBuffer();
+        const result = await mammoth.extractRawText({ arrayBuffer });
+        return (result.value || '').replace(/\r\n/g, '\n');
+      }
+
+      async function parsePdf(file, onProgress) {
+        if (!window.pdfjsLib) throw new Error('pdf.js 尚未載入');
+        const arrayBuffer = await file.arrayBuffer();
+        const pdf = await pdfjsLib.getDocument({
+          data: arrayBuffer,
+          cMapUrl: 'https://cdn.jsdelivr.net/npm/pdfjs-dist@3.11.174/cmaps/',
+          cMapPacked: true
+        }).promise;
+        const pageTexts = [];
+        let totalCharCount = 0;
+
+        for (let pageNum = 1; pageNum <= pdf.numPages; pageNum++) {
+          if (onProgress) onProgress(pageNum, pdf.numPages);
+          const page = await pdf.getPage(pageNum);
+          const content = await page.getTextContent();
+
+          const lines = [];
+          let currentY = null;
+          let currentLine = [];
+
+          for (const item of content.items) {
+            if (!('str' in item)) continue;
+            const y = Math.round(item.transform[5]);
+            if (currentY !== null && Math.abs(y - currentY) > 4) {
+              lines.push(currentLine.join(''));
+              currentLine = [];
+            }
+            currentY = y;
+            currentLine.push(item.str);
+            if (item.hasEOL) {
+              lines.push(currentLine.join(''));
+              currentLine = [];
+              currentY = null;
+            }
+          }
+          if (currentLine.length > 0) lines.push(currentLine.join(''));
+
+          const pageBody = lines.map(l => l.trimEnd()).join('\n').trim();
+          totalCharCount += pageBody.replace(/\s+/g, '').length;
+          pageTexts.push(state.keepPdfPageMarkers ? `=== 第 ${pageNum} 頁 ===\n${pageBody}` : pageBody);
+        }
+
+        if (totalCharCount === 0) {
+          showToast('提醒：此 PDF 提取文字為 0 字，可能為純圖片掃描檔，請先進行 OCR 辨識。', 'warning');
+        }
+        return pageTexts.join('\n\n');
+      }
+
+      function decodeArrayBuffer(arrayBuffer, preferredEncoding = 'utf-8') {
+        const bytes = new Uint8Array(arrayBuffer);
+        if (preferredEncoding === 'big5') return new TextDecoder('big5').decode(bytes);
+        try {
+          return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+        } catch (_) {
+          return new TextDecoder('big5').decode(bytes);
+        }
+      }
+
+      // 結構化 Excel (.xlsx / .xls) 解析器（支援多工作表與院內假 .xls HTML/TSV 容錯）
+      async function parseExcelStructured(file, encoding = 'utf-8') {
+        if (!window.XLSX) throw new Error('SheetJS xlsx 尚未載入');
+        const arrayBuffer = await file.arrayBuffer();
+        const bytes = new Uint8Array(arrayBuffer);
+
+        try {
+          const wb = XLSX.read(bytes, { type: 'array', cellDates: false });
+          const sheets = wb.SheetNames.map((sheetName) => {
+            const sheet = wb.Sheets[sheetName];
+            const rawRows = XLSX.utils.sheet_to_json(sheet, { header: 1, defval: '', raw: false });
+            // 清除全空尾列與統一轉字串
+            const cleanRows = rawRows
+              .map(row => (Array.isArray(row) ? row.map(cell => String(cell ?? '').replace(/\r?\n/g, ' ').trim()) : []))
+              .filter(row => row.some(c => c !== ''));
+            return { name: sheetName, rows: cleanRows };
+          });
+          const workbook = { sheets };
+          return { workbook, flatText: workbookToFlatText(workbook) };
+        } catch (xlsxErr) {
+          const errMsg = String(xlsxErr?.message || '');
+          if (/password|encrypt/i.test(errMsg)) {
+            throw new Error('此 Excel 檔案設有密碼保護，請先解除密碼後再上傳。');
+          }
+          const decodedText = decodeArrayBuffer(arrayBuffer, encoding).replace(/\r\n/g, '\n');
+          const nullByteCount = (decodedText.slice(0, 1000).match(/\u0000/g) || []).length;
+          if (nullByteCount > 20) {
+            throw new Error(`無法解析此 Excel 檔（${errMsg || '格式損毀'}），建議另存為 .xlsx 再試。`);
+          }
+          if (/<tr[\s>]/i.test(decodedText)) {
+            const wrapped = /<table[\s>]/i.test(decodedText) ? decodedText : `<table>${decodedText}</table>`;
+            const doc = new DOMParser().parseFromString(wrapped, 'text/html');
+            const rows = Array.from(doc.querySelectorAll('tr'))
+              .map(tr => Array.from(tr.querySelectorAll('th, td')).map(td => td.textContent.replace(/\s+/g, ' ').trim()))
+              .filter(r => r.some(c => c !== ''));
+            if (rows.length > 0) {
+              const workbook = { sheets: [{ name: file.name.replace(/\.[^.]+$/, ''), rows }] };
+              showToast(`偵測到「${file.name}」實為 HTML 表格檔，已自動轉為結構化工作表。`, 'info');
+              return { workbook, flatText: workbookToFlatText(workbook) };
+            }
+          }
+          if (decodedText.trim()) {
+            const workbook = parseTextToWorkbook(decodedText, file.name.replace(/\.[^.]+$/, ''));
+            showToast(`偵測到「${file.name}」實為分隔文字檔，已自動轉為結構化表格。`, 'info');
+            return { workbook, flatText: workbookToFlatText(workbook) };
+          }
+          throw new Error(`無法解析 Excel 檔案：${errMsg || '檔案內容為空'}`);
+        }
+      }
+
+      async function parsePlainText(file, encoding = 'utf-8') {
+        const arrayBuffer = await file.arrayBuffer();
+        return decodeArrayBuffer(arrayBuffer, encoding).replace(/\r\n/g, '\n');
+      }
+
+      // =========================================
+      // 共用前處理與數值分析工具
+      // =========================================
+      const PUNCT_REGEX = /[，。、；：！？「」『』（）()\[\]【】《》,.!?;:'"\-—–]/g;
+
+      function normalizeForCompare(str) {
+        let s = String(str ?? '');
+        if (state.ignoreCaseAndSpace) s = s.replace(/\u3000/g, ' ').toLowerCase();
+        if (state.ignorePunctuation) s = s.replace(PUNCT_REGEX, '');
+        if (state.ignoreWhitespace) s = s.replace(/\s+/g, '');
+        return s;
+      }
+
+      function parseStrictNumber(raw) {
+        const s = String(raw ?? '').trim();
+        if (!s) return null;
+        // 支援 NT$ / $ / 逗號 / 百分比，但不誤判代碼（如 MED001、2026/03/01、10-15）
+        const cleaned = s.replace(/^(NT\$|NTD|\$|￥|¥)\s*/i, '').replace(/,/g, '').replace(/\s*%$/, '').trim();
+        if (!/^[+-]?\d+(\.\d+)?$/.test(cleaned)) return null;
+        const num = Number(cleaned);
+        return Number.isFinite(num) ? num : null;
+      }
+
+      function areCellsEqual(a, b) {
+        const strA = String(a ?? '');
+        const strB = String(b ?? '');
+        if (state.ignoreNumFormat) {
+          const nA = parseStrictNumber(strA);
+          const nB = parseStrictNumber(strB);
+          if (nA !== null && nB !== null) {
+            return Math.abs(nA - nB) < 1e-9;
+          }
+        }
+        return normalizeForCompare(strA) === normalizeForCompare(strB);
+      }
+
+      function computeNumericDelta(a, b) {
+        const nA = parseStrictNumber(a);
+        const nB = parseStrictNumber(b);
+        if (nA === null || nB === null) return null;
+        const diff = nB - nA;
+        if (Math.abs(diff) < 1e-9) return null;
+        const sign = diff > 0 ? '+' : '';
+        const diffRounded = Number(diff.toFixed(4));
+        const pct = nA !== 0 ? ((diff / Math.abs(nA)) * 100) : null;
+        const pctStr = pct !== null ? ` (${sign}${pct.toFixed(1)}%)` : '';
+        return {
+          diff: diffRounded,
+          pct: pct !== null ? Number(pct.toFixed(1)) : null,
+          isPositive: diff > 0,
+          text: `${sign}${diffRounded.toLocaleString('en-US')}${pctStr}`
+        };
+      }
+
+      function computeCharDiff(strA, strB) {
+        const normA = state.ignoreCaseAndSpace ? String(strA).replace(/\u3000/g, ' ') : String(strA);
+        const normB = state.ignoreCaseAndSpace ? String(strB).replace(/\u3000/g, ' ') : String(strB);
+        const charParts = Diff.diffChars(normA, normB, { ignoreCase: state.ignoreCaseAndSpace });
+
+        let htmlA = '';
+        let htmlB = '';
+        let eqLen = 0;
+        let totLen = 0;
+
+        for (const part of charParts) {
+          const val = part.value;
+          const escaped = escapeHtml(val);
+          const isIgnoredNoise =
+            (state.ignoreWhitespace && /^\s+$/.test(val)) ||
+            (state.ignorePunctuation && val.replace(PUNCT_REGEX, '') === '');
+
+          if (part.removed) {
+            htmlA += isIgnoredNoise ? escaped : `<span class="diff-char-del">${escaped}</span>`;
+            if (!isIgnoredNoise) totLen += val.length;
+          } else if (part.added) {
+            htmlB += isIgnoredNoise ? escaped : `<span class="diff-char-add">${escaped}</span>`;
+            if (!isIgnoredNoise) totLen += val.length;
+          } else {
+            htmlA += escaped;
+            htmlB += escaped;
+            eqLen += val.length;
+            totLen += val.length;
+          }
+        }
+        return { htmlA, htmlB, eqLen, totLen };
+      }
+
+      // =========================================
+      // 主比對分派入口 (Text vs Excel)
+      // =========================================
+      function runComparison() {
+        if (state.compareEngine === 'excel') {
+          runExcelDiff();
+        } else {
+          runTextDiff();
+        }
+      }
+
+      // =========================================
+      // 引擎 1：純文字 / SOP / 合約雙層差異比對
+      // =========================================
+      function stitchPdfLines(text) {
+        const rawLines = text.replace(/\r\n/g, '\n').split('\n');
+        const result = [];
+        const endPunctuation = /[。！？：；.!?:;】」』）》\]\)]$/;
+        const listStart = /^(\s*)(===|[一二三四五六七八九十]+、|第[一二三四五六七八九十百千0-9]+[條章節點]|[\(（][一二三四五六七八九十0-9]+[\)）]|[0-9]+[\.\)、]|[-•▪*]|\s*$)/;
+
+        for (let i = 0; i < rawLines.length; i++) {
+          const line = rawLines[i];
+          if (
+            result.length > 0 &&
+            line.trim() !== '' &&
+            result[result.length - 1].trim() !== '' &&
+            !endPunctuation.test(result[result.length - 1].trim()) &&
+            !listStart.test(line)
+          ) {
+            const prev = result[result.length - 1].trimEnd();
+            const curr = line.trimStart();
+            const needSpace = /[A-Za-z0-9]$/.test(prev) && /^[A-Za-z0-9]/.test(curr);
+            result[result.length - 1] = prev + (needSpace ? ' ' : '') + curr;
+          } else {
+            result.push(line);
+          }
+        }
+        return result.join('\n');
+      }
+
+      function runTextDiff() {
+        let rawA = state.textA.replace(/\r\n/g, '\n');
+        let rawB = state.textB.replace(/\r\n/g, '\n');
+
+        if (!rawA && !rawB) {
+          state.rows = [];
+          state.hunks = [];
+          state.currentHunkIdx = -1;
+          updateStats(100, 0, 0, 0, 0, 0);
+          updateInputCounts();
+          renderActiveView();
+          renderChangesList();
+          updateHunkIndicator();
+          return;
+        }
+
+        if (state.normalizePdf) {
+          rawA = stitchPdfLines(rawA);
+          rawB = stitchPdfLines(rawB);
+        }
+
+        const linesA = rawA === '' ? [] : rawA.split('\n');
+        const linesB = rawB === '' ? [] : rawB.split('\n');
+
+        const lineDiff = Diff.diffArrays(linesA, linesB, {
+          comparator: (a, b) => normalizeForCompare(a) === normalizeForCompare(b)
+        });
+
+        const rows = [];
+        const hunks = [];
+        let lineNumA = 1;
+        let lineNumB = 1;
+        let hunkCounter = 0;
+        let addedCount = 0;
+        let removedCount = 0;
+        let modifiedCount = 0;
+        let equalChars = 0;
+        let totalChars = 0;
+
+        let i = 0;
+        while (i < lineDiff.length) {
+          const part = lineDiff[i];
+          if (!part.added && !part.removed) {
+            for (const text of part.value) {
+              rows.push({
+                type: 'equal', lineA: lineNumA++, lineB: lineNumB++,
+                textA: text, textB: text, htmlA: escapeHtml(text), htmlB: escapeHtml(text), hunkId: null
+              });
+              equalChars += text.length;
+              totalChars += text.length;
+            }
+            i++;
+          } else {
+            const removedLines = [];
+            const addedLines = [];
+            while (i < lineDiff.length && (lineDiff[i].removed || lineDiff[i].added)) {
+              if (lineDiff[i].removed) removedLines.push(...lineDiff[i].value);
+              if (lineDiff[i].added) addedLines.push(...lineDiff[i].value);
+              i++;
+            }
+
+            hunkCounter++;
+            const hunkId = hunkCounter;
+            const startLineA = lineNumA;
+            const startLineB = lineNumB;
+            const pairCount = Math.min(removedLines.length, addedLines.length);
+
+            for (let p = 0; p < pairCount; p++) {
+              const tA = removedLines[p];
+              const tB = addedLines[p];
+              const { htmlA, htmlB, eqLen, totLen } = computeCharDiff(tA, tB);
+              equalChars += eqLen;
+              totalChars += totLen;
+              modifiedCount++;
+              rows.push({ type: 'mod', lineA: lineNumA++, lineB: lineNumB++, textA: tA, textB: tB, htmlA, htmlB, hunkId });
+            }
+            for (let r = pairCount; r < removedLines.length; r++) {
+              const tA = removedLines[r];
+              removedCount++;
+              totalChars += tA.length;
+              rows.push({ type: 'del', lineA: lineNumA++, lineB: null, textA: tA, textB: null, htmlA: escapeHtml(tA), htmlB: '', hunkId });
+            }
+            for (let a = pairCount; a < addedLines.length; a++) {
+              const tB = addedLines[a];
+              addedCount++;
+              totalChars += tB.length;
+              rows.push({ type: 'add', lineA: null, lineB: lineNumB++, textA: null, textB: tB, htmlA: '', htmlB: escapeHtml(tB), hunkId });
+            }
+
+            let hunkType = 'mod';
+            if (removedLines.length > 0 && addedLines.length === 0) hunkType = 'del';
+            else if (addedLines.length > 0 && removedLines.length === 0) hunkType = 'add';
+
+            hunks.push({
+              id: hunkId,
+              reviewKey: `text::${hunkId}`,
+              type: hunkType,
+              lineA: startLineA,
+              lineB: startLineB,
+              subtitle: `A:${startLineA} → B:${startLineB}`,
+              previewA: removedLines[0] || '',
+              previewB: addedLines[0] || '',
+              count: Math.max(removedLines.length, addedLines.length)
+            });
+          }
+        }
+
+        const similarity = totalChars === 0 ? 100 : Math.round((equalChars / totalChars) * 1000) / 10;
+        state.rows = rows;
+        state.hunks = hunks;
+        state.expandedGroups.clear();
+        state.currentHunkIdx = hunks.length > 0 ? 0 : -1;
+
+        updateStats(similarity, hunks.length, addedCount, removedCount, modifiedCount, 0);
+        updateInputCounts();
+        renderActiveView();
+        renderChangesList();
+        updateHunkIndicator();
+      }
+
+      // =========================================
+      // 引擎 2：Excel 多工作表結構化比對引擎 (Spreadsheet Diff)
+      // =========================================
+      function getEffectiveWorkbook(side) {
+        if (side === 'A') {
+          if (state.workbookA) return state.workbookA;
+          if (state.textA.trim()) return parseTextToWorkbook(state.textA, '工作表 1');
+          return null;
+        }
+        if (state.workbookB) return state.workbookB;
+        if (state.textB.trim()) return parseTextToWorkbook(state.textB, '工作表 1');
+        return null;
+      }
+
+      function extractSheetTable(sheet, headerRowIdx) {
+        if (!sheet || !sheet.rows || sheet.rows.length === 0) {
+          return { headers: [], dataRows: [] };
+        }
+        const maxCols = sheet.rows.reduce((m, r) => Math.max(m, r.length), 0);
+        if (maxCols === 0) return { headers: [], dataRows: [] };
+
+        if (headerRowIdx < 0 || headerRowIdx >= sheet.rows.length) {
+          const headers = Array.from({ length: maxCols }, (_, i) => `欄 ${colIdxToLetter(i)}`);
+          return { headers, dataRows: sheet.rows };
+        }
+
+        const rawHeaders = sheet.rows[headerRowIdx];
+        const seen = new Map();
+        const headers = [];
+        for (let c = 0; c < maxCols; c++) {
+          let base = String(rawHeaders[c] ?? '').trim() || `欄 ${colIdxToLetter(c)}`;
+          const cnt = seen.get(base) || 0;
+          seen.set(base, cnt + 1);
+          headers.push(cnt === 0 ? base : `${base} (${cnt + 1})`);
+        }
+        return { headers, dataRows: sheet.rows.slice(headerRowIdx + 1) };
+      }
+
+      function detectBestKeyColumn(columns, rowsA, rowsB) {
+        const commonCols = columns.filter(c => c.status === 'both');
+        if (commonCols.length === 0) return '__INDEX__';
+
+        for (const col of commonCols) {
+          const valsA = rowsA.map(r => String(r[col.idxA] ?? '').trim()).filter(Boolean);
+          const valsB = rowsB.map(r => String(r[col.idxB] ?? '').trim()).filter(Boolean);
+          if (valsA.length === 0 && valsB.length === 0) continue;
+          const uniqA = new Set(valsA).size / Math.max(1, valsA.length);
+          const uniqB = new Set(valsB).size / Math.max(1, valsB.length);
+          if (uniqA >= 0.85 && uniqB >= 0.85) {
+            return col.name;
+          }
+        }
+        return '__INDEX__';
+      }
+
+      function computeSingleSheetDiff(sheetName, sheetA, sheetB) {
+        const hIdx = state.excel.headerRowIdx;
+        const tblA = extractSheetTable(sheetA, hIdx);
+        const tblB = extractSheetTable(sheetB, hIdx);
+
+        // 對齊欄位結構
+        const columns = [];
+        const mapB = new Map();
+        tblB.headers.forEach((h, idx) => mapB.set(h, idx));
+        const usedB = new Set();
+
+        tblA.headers.forEach((h, idxA) => {
+          if (mapB.has(h)) {
+            const idxB = mapB.get(h);
+            usedB.add(idxB);
+            columns.push({ name: h, idxA, idxB, status: 'both' });
+          } else {
+            columns.push({ name: h, idxA, idxB: -1, status: 'removed' });
+          }
+        });
+        tblB.headers.forEach((h, idxB) => {
+          if (!usedB.has(idxB)) {
+            columns.push({ name: h, idxA: -1, idxB, status: 'added' });
+          }
+        });
+
+        // 決定對齊鍵
+        let keyMode = state.excel.keyColName;
+        const detectedKey = detectBestKeyColumn(columns, tblA.dataRows, tblB.dataRows);
+        if (keyMode === '__AUTO__') {
+          keyMode = detectedKey;
+        } else if (keyMode !== '__INDEX__' && !columns.some(c => c.name === keyMode && c.status === 'both')) {
+          keyMode = detectedKey;
+        }
+
+        const keyCol = keyMode !== '__INDEX__' ? columns.find(c => c.name === keyMode && c.status === 'both') : null;
+        const paired = [];
+
+        if (!keyCol) {
+          // 依列號對齊
+          const maxLen = Math.max(tblA.dataRows.length, tblB.dataRows.length);
+          for (let i = 0; i < maxLen; i++) {
+            paired.push({
+              keyDisplay: `第 ${i + 1} 列`,
+              rowIdxA: i < tblA.dataRows.length ? i + 1 : null,
+              rowIdxB: i < tblB.dataRows.length ? i + 1 : null,
+              rowA: tblA.dataRows[i] || null,
+              rowB: tblB.dataRows[i] || null
+            });
+          }
+        } else {
+          // 依主鍵欄位精準配對（支援順序調動與重複鍵防遺漏）
+          const buildKeyedList = (rows, colIdx) => {
+            const counts = new Map();
+            return rows.map((row, idx) => {
+              const rawKey = String(row[colIdx] ?? '').trim() || `(空鍵#${idx + 1})`;
+              const normKey = normalizeForCompare(rawKey);
+              const occ = (counts.get(normKey) || 0) + 1;
+              counts.set(normKey, occ);
+              const uniqueKey = occ === 1 ? normKey : `${normKey}__#${occ}`;
+              const keyDisplay = occ === 1 ? rawKey : `${rawKey} (#${occ})`;
+              return { uniqueKey, keyDisplay, row, rowIdx: idx + 1 };
+            });
+          };
+
+          const listA = buildKeyedList(tblA.dataRows, keyCol.idxA);
+          const listB = buildKeyedList(tblB.dataRows, keyCol.idxB);
+          const mapListB = new Map();
+          listB.forEach(item => mapListB.set(item.uniqueKey, item));
+          const matchedB = new Set();
+
+          for (const itemA of listA) {
+            const matchB = mapListB.get(itemA.uniqueKey);
+            if (matchB) {
+              matchedB.add(itemA.uniqueKey);
+              paired.push({
+                keyDisplay: itemA.keyDisplay,
+                rowIdxA: itemA.rowIdx,
+                rowIdxB: matchB.rowIdx,
+                rowA: itemA.row,
+                rowB: matchB.row
+              });
+            } else {
+              paired.push({
+                keyDisplay: itemA.keyDisplay,
+                rowIdxA: itemA.rowIdx,
+                rowIdxB: null,
+                rowA: itemA.row,
+                rowB: null
+              });
+            }
+          }
+          for (const itemB of listB) {
+            if (!matchedB.has(itemB.uniqueKey)) {
+              paired.push({
+                keyDisplay: itemB.keyDisplay,
+                rowIdxA: null,
+                rowIdxB: itemB.rowIdx,
+                rowA: null,
+                rowB: itemB.row
+              });
+            }
+          }
+        }
+
+        // 逐儲存格比對
+        const diffRows = [];
+        const hunks = [];
+        const changedColNames = new Set();
+        let added = 0, removed = 0, modified = 0, cellChanges = 0, equalCells = 0, totalCells = 0;
+        let hunkId = 0;
+
+        for (const p of paired) {
+          const cells = [];
+          let rowType = 'equal';
+          const changedCols = [];
+
+          if (p.rowA && !p.rowB) {
+            rowType = 'del';
+            removed++;
+            for (const col of columns) {
+              const valA = col.idxA >= 0 ? String(p.rowA[col.idxA] ?? '') : '';
+              if (col.status !== 'added') totalCells++;
+              cells.push({ colName: col.name, status: 'del', valA, valB: '', delta: null });
+            }
+          } else if (!p.rowA && p.rowB) {
+            rowType = 'add';
+            added++;
+            for (const col of columns) {
+              const valB = col.idxB >= 0 ? String(p.rowB[col.idxB] ?? '') : '';
+              if (col.status !== 'removed') totalCells++;
+              cells.push({ colName: col.name, status: 'add', valA: '', valB, delta: null });
+            }
+          } else {
+            for (const col of columns) {
+              const valA = col.idxA >= 0 ? String(p.rowA[col.idxA] ?? '') : '';
+              const valB = col.idxB >= 0 ? String(p.rowB[col.idxB] ?? '') : '';
+              totalCells++;
+
+              if (col.status === 'added') {
+                if (valB !== '') {
+                  changedCols.push(col.name);
+                  changedColNames.add(col.name);
+                  cellChanges++;
+                } else {
+                  equalCells++;
+                }
+                cells.push({ colName: col.name, status: valB !== '' ? 'add' : 'equal', valA: '', valB, delta: null });
+              } else if (col.status === 'removed') {
+                if (valA !== '') {
+                  changedCols.push(col.name);
+                  changedColNames.add(col.name);
+                  cellChanges++;
+                } else {
+                  equalCells++;
+                }
+                cells.push({ colName: col.name, status: valA !== '' ? 'del' : 'equal', valA, valB: '', delta: null });
+              } else if (areCellsEqual(valA, valB)) {
+                equalCells++;
+                cells.push({ colName: col.name, status: 'equal', valA, valB, delta: null });
+              } else {
+                changedCols.push(col.name);
+                changedColNames.add(col.name);
+                cellChanges++;
+                const delta = computeNumericDelta(valA, valB);
+                const charDiff = !delta ? computeCharDiff(valA, valB) : null;
+                cells.push({ colName: col.name, status: 'mod', valA, valB, delta, charDiff });
+              }
+            }
+            if (changedCols.length > 0) {
+              rowType = 'mod';
+              modified++;
+            }
+          }
+
+          let myHunkId = null;
+          if (rowType !== 'equal') {
+            hunkId++;
+            myHunkId = hunkId;
+            const summaryPreview = rowType === 'mod'
+              ? `${p.keyDisplay}｜異動：${changedCols.join('、')}`
+              : `${p.keyDisplay}｜${rowType === 'add' ? '新增整列' : '刪除整列'}`;
+
+            hunks.push({
+              id: myHunkId,
+              reviewKey: `xl::${sheetName}::${p.keyDisplay}`,
+              sheetName,
+              type: rowType,
+              keyDisplay: p.keyDisplay,
+              changedCols,
+              subtitle: `${p.rowIdxA ? `A:${p.rowIdxA}` : 'A:-'} → ${p.rowIdxB ? `B:${p.rowIdxB}` : 'B:-'}`,
+              previewA: summaryPreview,
+              previewB: summaryPreview,
+              cells
+            });
+          }
+
+          diffRows.push({
+            type: rowType,
+            hunkId: myHunkId,
+            reviewKey: `xl::${sheetName}::${p.keyDisplay}`,
+            keyDisplay: p.keyDisplay,
+            rowIdxA: p.rowIdxA,
+            rowIdxB: p.rowIdxB,
+            changedCols,
+            cells
+          });
+        }
+
+        const sheetStatus = !sheetA ? 'added' : !sheetB ? 'removed' : (hunks.length > 0 ? 'modified' : 'equal');
+        const similarity = totalCells === 0 ? 100 : Math.round((equalCells / totalCells) * 1000) / 10;
+
+        return {
+          name: sheetName,
+          status: sheetStatus,
+          columns,
+          changedColNames,
+          keyColNameUsed: keyCol ? keyCol.name : '__INDEX__',
+          detectedKey,
+          rows: diffRows,
+          hunks,
+          stats: { similarity, hunks: hunks.length, added, removed, modified, cellChanges }
+        };
+      }
+
+      function runExcelDiff() {
+        const wbA = getEffectiveWorkbook('A');
+        const wbB = getEffectiveWorkbook('B');
+
+        if (!wbA && !wbB) {
+          state.excel.sheetsDiff = [];
+          state.hunks = [];
+          state.currentHunkIdx = -1;
+          updateStats(100, 0, 0, 0, 0, 0);
+          updateInputCounts();
+          renderActiveView();
+          renderChangesList();
+          updateHunkIndicator();
+          return;
+        }
+
+        const mapA = new Map((wbA?.sheets || []).map(s => [s.name, s]));
+        const mapB = new Map((wbB?.sheets || []).map(s => [s.name, s]));
+        const orderedNames = [];
+        (wbA?.sheets || []).forEach(s => orderedNames.push(s.name));
+        (wbB?.sheets || []).forEach(s => { if (!mapA.has(s.name)) orderedNames.push(s.name); });
+
+        const sheetsDiff = orderedNames.map(name => computeSingleSheetDiff(name, mapA.get(name), mapB.get(name)));
+        state.excel.sheetsDiff = sheetsDiff;
+
+        if (!state.excel.activeSheet || !sheetsDiff.some(s => s.name === state.excel.activeSheet)) {
+          // 優先選取第一個有異動的工作表
+          const firstChanged = sheetsDiff.find(s => s.hunks.length > 0) || sheetsDiff[0];
+          state.excel.activeSheet = firstChanged ? firstChanged.name : '';
+        }
+
+        applyActiveExcelSheet();
+      }
+
+      function applyActiveExcelSheet() {
+        const active = state.excel.sheetsDiff.find(s => s.name === state.excel.activeSheet) || state.excel.sheetsDiff[0];
+        if (!active) {
+          state.hunks = [];
+          state.currentHunkIdx = -1;
+          updateStats(100, 0, 0, 0, 0, 0);
+          renderActiveView();
+          renderChangesList();
+          updateHunkIndicator();
+          return;
+        }
+
+        state.hunks = active.hunks;
+        state.currentHunkIdx = active.hunks.length > 0 ? 0 : -1;
+
+        updateStats(
+          active.stats.similarity,
+          active.stats.hunks,
+          active.stats.added,
+          active.stats.removed,
+          active.stats.modified,
+          active.stats.cellChanges
+        );
+        updateInputCounts();
+        renderExcelToolbar(active);
+        renderActiveView();
+        renderChangesList();
+        updateHunkIndicator();
+      }
+
+      // =========================================
+      // 渲染引擎 (Text Diff + Excel Table / Cards)
+      // =========================================
+      function updateStats(similarity, hunks, added, removed, modified, cellChanges = 0) {
+        state.stats = { similarity, hunks, added, removed, modified, cellChanges };
+        el.statSimilarity.textContent = `${similarity}%`;
+        el.statHunks.textContent = hunks;
+        el.statHunksLabel.textContent = state.compareEngine === 'excel' ? '異動列' : '變更';
+        el.statAdded.textContent = `+${added}`;
+        el.statRemoved.textContent = `-${removed}`;
+        el.statModified.textContent = `~${modified}`;
+        el.sidebarCount.textContent = hunks;
+
+        // 顯示/隱藏 Excel 專屬異動儲存格計數與匯出按鈕
+        const isExcel = state.compareEngine === 'excel' && state.excel.sheetsDiff.length > 0;
+        el.statCellsPill.classList.toggle('hidden', !isExcel);
+        el.statCellsPill.classList.toggle('sm:inline-flex', isExcel);
+        el.statCells.textContent = cellChanges;
+        el.btnExportXlsxDesktop.classList.toggle('hidden', !isExcel);
+        el.btnExportXlsxMobile.classList.toggle('hidden', !isExcel);
+
+        const revCount = state.hunks.filter(h => state.reviewedKeys.has(h.reviewKey)).length;
+        el.statReviewed.textContent = `${revCount}/${hunks}`;
+        el.sidebarReviewedText.textContent = `已審閱 ${revCount}/${hunks}`;
+
+        if (hunks > 0) {
+          el.mobileBadge.textContent = hunks > 99 ? '99+' : hunks;
+          el.mobileBadge.classList.remove('hidden');
+        } else {
+          el.mobileBadge.classList.add('hidden');
+        }
+      }
+
+      function renderEmptyState() {
+        el.diffMinimap.classList.add('hidden');
+        el.diffHeaderExcel.classList.add('hidden');
+        el.diffHeaderSide.classList.toggle('hidden', state.viewMode !== 'side');
+        el.diffHeaderUnified.classList.toggle('hidden', state.viewMode !== 'unified');
+
+        el.diffViewport.innerHTML = `
+          <div class="h-full min-h-[220px] flex flex-col items-center justify-center p-6 text-center text-slate-400">
+            <div class="w-12 h-12 rounded-2xl bg-slate-100 text-slate-400 flex items-center justify-center mb-3">
+              <svg class="w-6 h-6" fill="none" stroke="currentColor" stroke-width="1.6" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" d="M3 10h18M3 14h18m-9-4v8m-7 0h14a2 2 0 002-2V8a2 2 0 00-2-2H5a2 2 0 00-2 2v8a2 2 0 002 2z" />
+              </svg>
+            </div>
+            <p class="text-sm font-semibold text-slate-700">尚未載入比對內容</p>
+            <p class="text-xs text-slate-500 mt-1 max-w-md">上傳 Excel (.xlsx/.xls/.csv)、Word (.docx)、PDF 或貼上文字，即可體驗多工作表儲存格比對與繁中字元級精準高亮</p>
+            <div class="flex flex-wrap items-center justify-center gap-2 mt-4">
+              <button type="button" data-quick-sample="inventory" class="quick-sample-btn px-3 py-1.5 rounded-lg text-xs font-semibold bg-emerald-50 hover:bg-emerald-100 text-emerald-700 border border-emerald-200 transition cursor-pointer">體驗 Excel 多工作表比對</button>
+              <button type="button" data-quick-sample="sop" class="quick-sample-btn px-3 py-1.5 rounded-lg text-xs font-medium bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 transition cursor-pointer">載入藥局 SOP 範例</button>
+              <button type="button" data-quick-sample="contract" class="quick-sample-btn px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200 transition cursor-pointer">載入合約條款範例</button>
+            </div>
+          </div>
+        `;
+        el.diffViewport.querySelectorAll('.quick-sample-btn').forEach(btn => {
+          btn.addEventListener('click', () => loadSample(btn.getAttribute('data-quick-sample')));
+        });
+      }
+
+      function renderActiveView() {
+        if (state.compareEngine === 'excel') {
+          if (state.excel.sheetsDiff.length === 0) {
+            renderEmptyState();
+            return;
+          }
+          el.diffHeaderSide.classList.add('hidden');
+          el.diffHeaderUnified.classList.add('hidden');
+          el.diffHeaderExcel.classList.remove('hidden');
+          renderExcelDiffViewport();
+        } else {
+          el.diffHeaderExcel.classList.add('hidden');
+          renderTextDiffViewport();
+        }
+      }
+
+      // ---- Excel 工具列渲染 ----
+      function renderExcelToolbar(activeSheet) {
+        // 1. 工作表分頁膠囊
+        el.excelSheetTabs.innerHTML = state.excel.sheetsDiff.map((sh) => {
+          const isAct = sh.name === activeSheet.name;
+          let badge = '';
+          if (sh.status === 'added') badge = `<span class="px-1.5 py-0.2 rounded text-[10px] font-bold bg-emerald-100 text-emerald-700">僅新版</span>`;
+          else if (sh.status === 'removed') badge = `<span class="px-1.5 py-0.2 rounded text-[10px] font-bold bg-rose-100 text-rose-700">僅舊版</span>`;
+          else if (sh.stats.hunks > 0) badge = `<span class="px-1.5 py-0.2 rounded-full text-[10px] font-bold ${isAct ? 'bg-indigo-100 text-indigo-700' : 'bg-amber-100 text-amber-800'} tabular-nums">${sh.stats.hunks}</span>`;
+          else badge = `<span class="text-[10px] font-bold text-emerald-600">✓</span>`;
+
+          return `
+            <button type="button" data-sheet-name="${escapeHtml(sh.name)}" class="excel-sheet-tab shrink-0 h-7 inline-flex items-center gap-1.5 px-2.5 rounded-lg text-xs border transition cursor-pointer ${isAct ? 'bg-white text-indigo-700 font-bold border-indigo-300 shadow-sm' : 'bg-slate-100/80 text-slate-600 font-medium border-transparent hover:bg-white hover:border-slate-200'}">
+              <span class="max-w-[130px] truncate">${escapeHtml(sh.name)}</span>
+              ${badge}
+            </button>
+          `;
+        }).join('');
+
+        el.excelSheetTabs.querySelectorAll('.excel-sheet-tab').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            state.excel.activeSheet = btn.getAttribute('data-sheet-name');
+            applyActiveExcelSheet();
+          });
+        });
+
+        // 2. 主鍵下拉選單
+        const commonCols = activeSheet.columns.filter(c => c.status === 'both');
+        const autoLabel = activeSheet.detectedKey === '__INDEX__' ? '自動 (依列號)' : `自動 (${activeSheet.detectedKey})`;
+        let opts = `<option value="__AUTO__">${escapeHtml(autoLabel)}</option><option value="__INDEX__">依列號對齊 (1, 2, 3...)</option>`;
+        commonCols.forEach(c => {
+          opts += `<option value="${escapeHtml(c.name)}">主鍵：${escapeHtml(c.name)}</option>`;
+        });
+        el.excelKeySelect.innerHTML = opts;
+        el.excelKeySelect.value = commonCols.some(c => c.name === state.excel.keyColName) || state.excel.keyColName === '__INDEX__'
+          ? state.excel.keyColName
+          : '__AUTO__';
+
+        el.excelHeaderSelect.value = String(state.excel.headerRowIdx);
+
+        // 3. 僅異動欄膠囊狀態
+        const on = state.excel.onlyChangedCols;
+        el.btnExcelOnlyCols.classList.toggle('bg-indigo-600', on);
+        el.btnExcelOnlyCols.classList.toggle('text-white', on);
+        el.btnExcelOnlyCols.classList.toggle('border-indigo-600', on);
+        el.btnExcelOnlyCols.classList.toggle('bg-white', !on);
+        el.btnExcelOnlyCols.classList.toggle('text-slate-700', !on);
+        el.btnExcelOnlyCols.classList.toggle('border-slate-300', !on);
+        el.dotOnlyCols.classList.toggle('bg-white', on);
+        el.dotOnlyCols.classList.toggle('bg-slate-400', !on);
+
+        // 4. 工作表摘要資訊
+        const keyTxt = activeSheet.keyColNameUsed === '__INDEX__' ? '依列號對齊' : `主鍵：${activeSheet.keyColNameUsed}`;
+        el.excelSheetMeta.innerHTML = `<span>${activeSheet.rows.length} 列 × ${activeSheet.columns.length} 欄</span><span>·</span><span class="text-indigo-700 font-medium">${escapeHtml(keyTxt)}</span>`;
+      }
+
+      // ---- Excel 差異視窗渲染 (桌機固定欄表頭試算表 / 手機卡片或橫表) ----
+      function renderExcelDiffViewport() {
+        const sheet = state.excel.sheetsDiff.find(s => s.name === state.excel.activeSheet);
+        if (!sheet) {
+          renderEmptyState();
+          return;
+        }
+
+        const displayRows = state.onlyDiffs ? sheet.rows.filter(r => r.type !== 'equal') : sheet.rows;
+
+        if (displayRows.length === 0) {
+          el.diffMinimap.classList.add('hidden');
+          el.diffViewport.innerHTML = `
+            <div class="h-full min-h-[200px] flex flex-col items-center justify-center p-6 text-center">
+              <div class="w-11 h-11 rounded-full bg-emerald-50 text-emerald-600 flex items-center justify-center mb-2.5">
+                <svg class="w-6 h-6" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7" />
+                </svg>
+              </div>
+              <p class="text-sm font-bold text-slate-800">工作表「${escapeHtml(sheet.name)}」完全一致！</p>
+              <p class="text-xs text-slate-500 mt-1">在目前的防噪與數值格式設定下，未偵測到任何儲存格差異。</p>
+            </div>
+          `;
+          return;
+        }
+
+        // 篩選要顯示的欄位（若啟用「僅異動欄」，保留主鍵欄 + 有異動的欄位）
+        const visibleCols = sheet.columns
+          .map((col, colIdx) => ({ col, colIdx }))
+          .filter(({ col }) => {
+            if (!state.excel.onlyChangedCols) return true;
+            if (col.name === sheet.keyColNameUsed) return true;
+            if (col.status !== 'both') return true;
+            return sheet.changedColNames.has(col.name);
+          });
+
+        const useMobileCards = window.innerWidth < 768 && state.excel.mobileLayout === 'cards';
+        if (useMobileCards) {
+          renderExcelMobileCards(sheet, displayRows, visibleCols);
+        } else {
+          renderExcelTable(sheet, displayRows, visibleCols);
+        }
+
+        renderExcelMinimap(displayRows);
+        if (state.searchQuery) applySearchHighlight();
+      }
+
+      function renderCellDiffHtml(cell) {
+        if (cell.status === 'equal') {
+          return `<span class="text-slate-700">${escapeHtml(cell.valB || cell.valA) || '<span class="text-slate-300">—</span>'}</span>`;
+        }
+        if (cell.status === 'add') {
+          return `<span class="font-semibold text-emerald-800">${escapeHtml(cell.valB) || '<span class="text-emerald-300">(空)</span>'}</span>`;
+        }
+        if (cell.status === 'del') {
+          return `<span class="line-through text-rose-700/90">${escapeHtml(cell.valA) || '<span class="text-rose-300">(空)</span>'}</span>`;
+        }
+        // Modified cell
+        if (cell.delta && state.showNumDelta) {
+          const deltaCls = cell.delta.isPositive
+            ? 'bg-emerald-100 text-emerald-800 border-emerald-200'
+            : 'bg-rose-100 text-rose-800 border-rose-200';
+          return `
+            <div class="flex flex-col gap-0.5">
+              <div class="flex items-center flex-wrap gap-1">
+                <span class="diff-char-del">${escapeHtml(cell.valA || '(空)')}</span>
+                <span class="text-slate-400 text-[10px]">→</span>
+                <span class="diff-char-add">${escapeHtml(cell.valB || '(空)')}</span>
+              </div>
+              <div>
+                <span class="inline-block px-1.5 py-0.2 rounded border text-[10px] font-bold tabular-nums ${deltaCls}">${escapeHtml(cell.delta.text)}</span>
+              </div>
+            </div>`;
+        }
+        const aHtml = cell.charDiff ? cell.charDiff.htmlA : `<span class="diff-char-del">${escapeHtml(cell.valA || '(空)')}</span>`;
+        const bHtml = cell.charDiff ? cell.charDiff.htmlB : `<span class="diff-char-add">${escapeHtml(cell.valB || '(空)')}</span>`;
+        return `
+          <div class="flex flex-col gap-0.5 leading-snug">
+            <div class="text-rose-800"><span class="text-[10px] font-bold text-rose-500 mr-1">-</span>${aHtml || '(空)'}</div>
+            <div class="text-emerald-800"><span class="text-[10px] font-bold text-emerald-600 mr-1">+</span>${bHtml || '(空)'}</div>
+          </div>`;
+      }
+
+      function renderExcelTable(sheet, displayRows, visibleCols) {
+        const badgeMap = {
+          equal: '<span class="inline-block w-2 h-2 rounded-full bg-slate-300" title="未變更"></span>',
+          mod: '<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-800">修改</span>',
+          add: '<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-100 text-emerald-800">新增</span>',
+          del: '<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-rose-100 text-rose-800">刪除</span>'
+        };
+
+        const ths = visibleCols.map(({ col }) => {
+          let statusTag = '';
+          let bgCls = 'bg-slate-100 text-slate-700';
+          if (col.status === 'added') {
+            statusTag = ' <span class="px-1 py-0.2 rounded text-[9px] bg-emerald-200 text-emerald-800">+新增欄</span>';
+            bgCls = 'bg-emerald-50 text-emerald-900';
+          } else if (col.status === 'removed') {
+            statusTag = ' <span class="px-1 py-0.2 rounded text-[9px] bg-rose-200 text-rose-800">-刪除欄</span>';
+            bgCls = 'bg-rose-50 text-rose-900';
+          } else if (col.name === sheet.keyColNameUsed) {
+            statusTag = ' <span class="px-1 py-0.2 rounded text-[9px] bg-indigo-100 text-indigo-700">主鍵</span>';
+          }
+          return `<th class="${bgCls} border-b border-r border-slate-200 px-2.5 py-2 text-left text-[11px] font-bold whitespace-nowrap">${escapeHtml(col.name)}${statusTag}</th>`;
+        }).join('');
+
+        const trs = displayRows.map((r) => {
+          const hunkAttr = r.hunkId ? `data-hunk="${r.hunkId}"` : '';
+          const rowBg = r.type === 'add' ? 'bg-emerald-50/75' : r.type === 'del' ? 'bg-rose-50/75' : r.type === 'mod' ? 'bg-white' : 'bg-white hover:bg-slate-50/60';
+          const stickyBg = r.type === 'add' ? 'bg-emerald-50' : r.type === 'del' ? 'bg-rose-50' : r.type === 'mod' ? 'bg-amber-50/60' : 'bg-slate-50';
+
+          const tds = visibleCols.map(({ col, colIdx }) => {
+            const cell = r.cells[colIdx];
+            const isKeyCol = col.name === sheet.keyColNameUsed;
+            const cellBg = cell.status === 'mod' ? 'diff-cell-mod' : '';
+            return `<td class="diff-text-cell ${isKeyCol ? 'font-semibold text-slate-900' : ''} ${cellBg} border-b border-r border-slate-200/80 px-2.5 py-1.5 align-top min-w-[96px] max-w-[280px]">${renderCellDiffHtml(cell)}</td>`;
+          }).join('');
+
+          return `
+            <tr ${hunkAttr} class="${rowBg}">
+              <td class="excel-sticky-col ${stickyBg} shadow-[2px_0_4px_rgba(15,23,42,0.05)] border-b border-r border-slate-200 px-2 py-1.5 align-top whitespace-nowrap">
+                <div class="flex flex-col items-center gap-0.5">
+                  ${badgeMap[r.type]}
+                  <span class="text-[10px] text-slate-400 tabular-nums">${r.rowIdxA ?? '—'}/${r.rowIdxB ?? '—'}</span>
+                </div>
+              </td>
+              ${tds}
+            </tr>`;
+        }).join('');
+
+        el.diffViewport.innerHTML = `
+          <table class="excel-table diff-font text-xs">
+            <thead>
+              <tr>
+                <th class="excel-sticky-col bg-slate-100 shadow-[2px_0_4px_rgba(15,23,42,0.06)] border-b border-r border-slate-200 px-2 py-2 text-center text-[11px] font-bold text-slate-600 w-16 whitespace-nowrap">狀態</th>
+                ${ths}
+              </tr>
+            </thead>
+            <tbody>${trs}</tbody>
+          </table>`;
+      }
+
+      // 手機版專屬 Excel 紀錄卡片檢視（零橫向捲軸，直覺閱讀每一筆欄位變化！）
+      function renderExcelMobileCards(sheet, displayRows, visibleCols) {
+        const badgeMap = {
+          equal: '<span class="px-1.5 py-0.5 rounded text-[10px] font-semibold bg-slate-100 text-slate-500">未變更</span>',
+          mod: '<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-800">修改</span>',
+          add: '<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-100 text-emerald-800">新增</span>',
+          del: '<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-rose-100 text-rose-800">刪除</span>'
+        };
+
+        const cards = displayRows.map((r) => {
+          const hunkAttr = r.hunkId ? `data-hunk="${r.hunkId}"` : '';
+          const borderCls = r.type === 'add' ? 'border-emerald-200 bg-emerald-50/40'
+            : r.type === 'del' ? 'border-rose-200 bg-rose-50/40'
+            : r.type === 'mod' ? 'border-amber-200 bg-white'
+            : 'border-slate-200 bg-white';
+
+          // 修改列優先只顯示有異動的欄位（或當僅異動欄關閉時顯示全部）
+          const fieldsToRender = visibleCols.filter(({ col, colIdx }) => {
+            if (col.name === sheet.keyColNameUsed) return false;
+            if (r.type === 'mod' && state.onlyDiffs) return r.cells[colIdx].status !== 'equal';
+            return true;
+          });
+
+          const rowsHtml = fieldsToRender.map(({ col, colIdx }) => {
+            const cell = r.cells[colIdx];
+            const highlightCls = cell.status === 'mod' ? 'bg-amber-50/80 border-amber-200/70' : 'bg-slate-50/70 border-slate-100';
+            return `
+              <div class="flex items-start justify-between gap-2 px-2 py-1 rounded-lg border ${highlightCls}">
+                <span class="text-[11px] font-semibold text-slate-500 shrink-0 max-w-[40%] truncate">${escapeHtml(col.name)}</span>
+                <div class="diff-text-cell text-xs text-right min-w-0 flex-1">${renderCellDiffHtml(cell)}</div>
+              </div>`;
+          }).join('');
+
+          return `
+            <div ${hunkAttr} class="diff-row-item rounded-xl border p-2.5 space-y-1.5 shadow-sm ${borderCls}">
+              <div class="flex items-center justify-between gap-2 pb-1.5 border-b border-slate-100">
+                <div class="flex items-center gap-1.5 min-w-0">
+                  ${badgeMap[r.type]}
+                  <span class="text-xs font-bold text-slate-900 truncate">${escapeHtml(r.keyDisplay)}</span>
+                </div>
+                <span class="text-[10px] text-slate-400 tabular-nums shrink-0">原:${r.rowIdxA ?? '-'} / 新:${r.rowIdxB ?? '-'}</span>
+              </div>
+              <div class="space-y-1">${rowsHtml || '<div class="text-[11px] text-slate-400 text-center py-1">無其他欄位</div>'}</div>
+            </div>`;
+        }).join('');
+
+        el.diffViewport.innerHTML = `<div class="p-2.5 space-y-2 diff-font">${cards}</div>`;
+      }
+
+      function renderExcelMinimap(displayRows) {
+        const hasChanges = displayRows.some(r => r.type !== 'equal');
+        if (!hasChanges || displayRows.length === 0) {
+          el.diffMinimap.classList.add('hidden');
+          return;
+        }
+        el.diffMinimap.classList.remove('hidden');
+        const total = displayRows.length;
+        const marks = [];
+        displayRows.forEach((r, idx) => {
+          if (r.type === 'equal') return;
+          const topPct = (idx / total) * 100;
+          const color = r.type === 'add' ? 'bg-emerald-500' : r.type === 'del' ? 'bg-rose-500' : 'bg-amber-500';
+          marks.push(`<span class="absolute left-0.5 right-0.5 h-[4px] rounded-full ${color}" style="top:${topPct.toFixed(2)}%"></span>`);
+        });
+        el.diffMinimap.innerHTML = marks.join('');
+      }
+
+      // ---- 純文字比對渲染 (成對列並排 / 單欄整合) ----
+      function buildTextDisplayItems() {
+        const rows = state.rows;
+        if (!state.onlyDiffs || rows.length === 0) {
+          return rows.map((row, idx) => ({ kind: 'row', row, idx }));
+        }
+        const CONTEXT = 2;
+        const visible = new Array(rows.length).fill(false);
+        for (let i = 0; i < rows.length; i++) {
+          if (rows[i].type !== 'equal') {
+            for (let j = Math.max(0, i - CONTEXT); j <= Math.min(rows.length - 1, i + CONTEXT); j++) visible[j] = true;
+          }
+        }
+        const items = [];
+        let i = 0, groupId = 0;
+        while (i < rows.length) {
+          if (visible[i]) {
+            items.push({ kind: 'row', row: rows[i], idx: i });
+            i++;
+          } else {
+            const start = i;
+            while (i < rows.length && !visible[i]) i++;
+            groupId++;
+            if (state.expandedGroups.has(groupId)) {
+              for (let k = start; k < i; k++) items.push({ kind: 'row', row: rows[k], idx: k });
+            } else {
+              items.push({ kind: 'collapsed', groupId, count: i - start });
+            }
+          }
+        }
+        return items;
+      }
+
+      function renderTextDiffViewport() {
+        if (state.rows.length === 0) {
+          renderEmptyState();
+          return;
+        }
+        el.diffViewport.classList.toggle('diff-nowrap', !state.wordWrap);
+
+        if (state.hunks.length === 0 && state.onlyDiffs) {
+          el.diffMinimap.classList.add('hidden');
+          el.diffViewport.innerHTML = `
+            <div class="h-full min-h-[220px] flex flex-col items-center justify-center p-6 text-center">
+              <div class="w-12 h-12 rounded-full bg-emerald-50 text-emerald-600 flex items-center justify-center mb-3">
+                <svg class="w-6 h-6" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24">
+                  <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7" />
+                </svg>
+              </div>
+              <p class="text-sm font-bold text-slate-800">兩份文件內容完全一致！</p>
+              <p class="text-xs text-slate-500 mt-1">在目前的防噪比對設定下，未偵測到任何差異。</p>
+            </div>`;
+          return;
+        }
+
+        const items = buildTextDisplayItems();
+        if (state.viewMode === 'side') {
+          el.diffHeaderSide.classList.remove('hidden');
+          el.diffHeaderUnified.classList.add('hidden');
+          renderSideBySidePaired(items);
+        } else {
+          el.diffHeaderSide.classList.add('hidden');
+          el.diffHeaderUnified.classList.remove('hidden');
+          renderUnified(items);
+        }
+
+        bindExpandButtons();
+        renderTextMinimap(items);
+        if (state.searchQuery) applySearchHighlight();
+      }
+
+      function renderSideBySidePaired(items) {
+        const chunks = [];
+        for (const item of items) {
+          if (item.kind === 'collapsed') {
+            chunks.push(`<div class="no-print bg-slate-100/90 hover:bg-slate-200/80 border-b border-slate-200 px-3 py-1.5 text-center text-xs font-medium text-slate-600 cursor-pointer select-none transition expand-group-btn" data-group="${item.groupId}">⋯ 展開 ${item.count} 行未變更內容 ⋯</div>`);
+            continue;
+          }
+          const r = item.row;
+          const hunkAttr = r.hunkId ? `data-hunk="${r.hunkId}"` : '';
+          let leftCellCls = '', leftGutterCls = 'bg-slate-50/80 text-slate-400 border-slate-200/70', leftNum = r.lineA ?? '', leftContent = r.htmlA || '&nbsp;';
+          if (r.type === 'del' || r.type === 'mod') { leftCellCls = 'diff-cell-del'; leftGutterCls = 'diff-gutter-del border-rose-200/70'; }
+          else if (r.type === 'add') { leftCellCls = 'diff-cell-empty'; leftGutterCls = 'bg-slate-50/50 text-slate-300 border-slate-200/60'; leftNum = ''; leftContent = '&nbsp;'; }
+
+          let rightCellCls = '', rightGutterCls = 'bg-slate-50/80 text-slate-400 border-slate-200/70', rightNum = r.lineB ?? '', rightContent = r.htmlB || '&nbsp;';
+          if (r.type === 'add' || r.type === 'mod') { rightCellCls = 'diff-cell-add'; rightGutterCls = 'diff-gutter-add border-emerald-200/70'; }
+          else if (r.type === 'del') { rightCellCls = 'diff-cell-empty'; rightGutterCls = 'bg-slate-50/50 text-slate-300 border-slate-200/60'; rightNum = ''; rightContent = '&nbsp;'; }
+
+          chunks.push(`
+            <div ${hunkAttr} class="diff-row-item grid grid-cols-2 border-b border-slate-100">
+              <div class="flex min-w-0 border-r border-slate-200 ${leftCellCls}">
+                <div class="w-9 sm:w-11 shrink-0 px-1.5 sm:px-2 py-0.5 text-right text-[11px] border-r tabular-nums select-none ${leftGutterCls}">${leftNum}</div>
+                <div class="diff-text-cell flex-1 min-w-0 px-2 sm:px-3 py-0.5">${leftContent}</div>
+              </div>
+              <div class="flex min-w-0 ${rightCellCls}">
+                <div class="w-9 sm:w-11 shrink-0 px-1.5 sm:px-2 py-0.5 text-right text-[11px] border-r tabular-nums select-none ${rightGutterCls}">${rightNum}</div>
+                <div class="diff-text-cell flex-1 min-w-0 px-2 sm:px-3 py-0.5">${rightContent}</div>
+              </div>
+            </div>`);
+        }
+        el.diffViewport.innerHTML = `<div class="diff-font min-w-full">${chunks.join('')}</div>`;
+      }
+
+      function renderUnified(items) {
+        const chunks = [];
+        for (const item of items) {
+          if (item.kind === 'collapsed') {
+            chunks.push(`<div class="no-print bg-slate-100/90 hover:bg-slate-200/80 border-b border-slate-200 px-3 py-1.5 text-center text-xs font-medium text-slate-600 cursor-pointer select-none transition expand-group-btn" data-group="${item.groupId}">⋯ 展開 ${item.count} 行未變更內容 ⋯</div>`);
+            continue;
+          }
+          const r = item.row;
+          const hunkAttr = r.hunkId ? `data-hunk="${r.hunkId}"` : '';
+          if (r.type === 'equal') {
+            chunks.push(`<div class="diff-row-item flex border-b border-slate-100"><div class="w-8 sm:w-10 shrink-0 px-1 py-0.5 text-right text-[11px] text-slate-400 bg-slate-50 border-r border-slate-200/60 tabular-nums select-none">${r.lineA}</div><div class="w-8 sm:w-10 shrink-0 px-1 py-0.5 text-right text-[11px] text-slate-400 bg-slate-50 border-r border-slate-200/70 tabular-nums select-none">${r.lineB}</div><div class="w-5 shrink-0 text-center text-slate-300 select-none"> </div><div class="diff-text-cell flex-1 min-w-0 px-2 py-0.5 text-slate-700">${r.htmlA || '&nbsp;'}</div></div>`);
+          } else if (r.type === 'del') {
+            chunks.push(`<div ${hunkAttr} class="diff-row-item flex border-b border-rose-200/60 diff-cell-del"><div class="w-8 sm:w-10 shrink-0 px-1 py-0.5 text-right text-[11px] diff-gutter-del border-r border-rose-200/60 tabular-nums select-none">${r.lineA}</div><div class="w-8 sm:w-10 shrink-0 px-1 py-0.5 text-right text-[11px] bg-rose-50/70 border-r border-rose-200/70 select-none"></div><div class="w-5 shrink-0 text-center font-bold text-rose-600 select-none">-</div><div class="diff-text-cell flex-1 min-w-0 px-2 py-0.5">${r.htmlA || '&nbsp;'}</div></div>`);
+          } else if (r.type === 'add') {
+            chunks.push(`<div ${hunkAttr} class="diff-row-item flex border-b border-emerald-200/60 diff-cell-add"><div class="w-8 sm:w-10 shrink-0 px-1 py-0.5 text-right text-[11px] bg-emerald-50/70 border-r border-emerald-200/60 select-none"></div><div class="w-8 sm:w-10 shrink-0 px-1 py-0.5 text-right text-[11px] diff-gutter-add border-r border-emerald-200/70 tabular-nums select-none">${r.lineB}</div><div class="w-5 shrink-0 text-center font-bold text-emerald-600 select-none">+</div><div class="diff-text-cell flex-1 min-w-0 px-2 py-0.5">${r.htmlB || '&nbsp;'}</div></div>`);
+          } else if (r.type === 'mod') {
+            chunks.push(`<div ${hunkAttr} class="diff-row-item flex border-b border-rose-200/50 diff-cell-del"><div class="w-8 sm:w-10 shrink-0 px-1 py-0.5 text-right text-[11px] diff-gutter-del border-r border-rose-200/60 tabular-nums select-none">${r.lineA}</div><div class="w-8 sm:w-10 shrink-0 px-1 py-0.5 text-right text-[11px] bg-rose-50/70 border-r border-rose-200/70 select-none"></div><div class="w-5 shrink-0 text-center font-bold text-rose-600 select-none">-</div><div class="diff-text-cell flex-1 min-w-0 px-2 py-0.5">${r.htmlA || '&nbsp;'}</div></div><div ${hunkAttr} class="diff-row-item flex border-b border-emerald-200/60 diff-cell-add"><div class="w-8 sm:w-10 shrink-0 px-1 py-0.5 text-right text-[11px] bg-emerald-50/70 border-r border-emerald-200/60 select-none"></div><div class="w-8 sm:w-10 shrink-0 px-1 py-0.5 text-right text-[11px] diff-gutter-add border-r border-emerald-200/70 tabular-nums select-none">${r.lineB}</div><div class="w-5 shrink-0 text-center font-bold text-emerald-600 select-none">+</div><div class="diff-text-cell flex-1 min-w-0 px-2 py-0.5">${r.htmlB || '&nbsp;'}</div></div>`);
+          }
+        }
+        el.diffViewport.innerHTML = `<div class="diff-font min-w-full">${chunks.join('')}</div>`;
+      }
+
+      function renderTextMinimap(items) {
+        if (state.hunks.length === 0 || items.length === 0) {
+          el.diffMinimap.classList.add('hidden');
+          return;
+        }
+        el.diffMinimap.classList.remove('hidden');
+        const total = items.length;
+        const marks = [];
+        items.forEach((item, idx) => {
+          if (item.kind !== 'row' || item.row.type === 'equal') return;
+          const topPct = (idx / total) * 100;
+          const color = item.row.type === 'add' ? 'bg-emerald-500' : item.row.type === 'del' ? 'bg-rose-500' : 'bg-amber-500';
+          marks.push(`<span class="absolute left-0.5 right-0.5 h-[3px] rounded-full ${color}" style="top:${topPct.toFixed(2)}%"></span>`);
+        });
+        el.diffMinimap.innerHTML = marks.join('');
+      }
+
+      el.diffMinimap.addEventListener('click', (e) => {
+        const rect = el.diffMinimap.getBoundingClientRect();
+        const ratio = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+        el.diffViewport.scrollTo({ top: ratio * (el.diffViewport.scrollHeight - el.diffViewport.clientHeight), behavior: 'smooth' });
+      });
+
+      function bindExpandButtons() {
+        el.diffViewport.querySelectorAll('.expand-group-btn').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            state.expandedGroups.add(Number(btn.getAttribute('data-group')));
+            renderActiveView();
+          });
+        });
+      }
+
+      // =========================================
+      // 差異內關鍵字搜尋 (DOM-Safe TreeWalker)
+      // =========================================
+      function clearSearchHighlights() {
+        el.diffViewport.querySelectorAll('mark.diff-search-hit').forEach((mark) => {
+          const parent = mark.parentNode;
+          if (!parent) return;
+          parent.replaceChild(document.createTextNode(mark.textContent), mark);
+          parent.normalize();
+        });
+        state.searchHits = [];
+        state.searchHitIdx = -1;
+      }
+
+      function applySearchHighlight() {
+        clearSearchHighlights();
+        const q = state.searchQuery.trim();
+        if (!q) {
+          el.searchMatchCount.classList.add('hidden');
+          el.btnSearchNext.classList.add('hidden');
+          el.btnSearchClear.classList.add('hidden');
+          return;
+        }
+
+        const qLower = q.toLowerCase();
+        const cells = el.diffViewport.querySelectorAll('.diff-text-cell');
+        const hits = [];
+
+        cells.forEach((cell) => {
+          const walker = document.createTreeWalker(cell, NodeFilter.SHOW_TEXT);
+          const textNodes = [];
+          let node;
+          while ((node = walker.nextNode())) {
+            if (node.nodeValue && node.nodeValue.toLowerCase().includes(qLower)) textNodes.push(node);
+          }
+          textNodes.forEach((textNode) => {
+            const val = textNode.nodeValue;
+            const lower = val.toLowerCase();
+            const frag = document.createDocumentFragment();
+            let lastIdx = 0, pos;
+            while ((pos = lower.indexOf(qLower, lastIdx)) !== -1) {
+              if (pos > lastIdx) frag.appendChild(document.createTextNode(val.slice(lastIdx, pos)));
+              const mark = document.createElement('mark');
+              mark.className = 'diff-search-hit';
+              mark.textContent = val.slice(pos, pos + q.length);
+              frag.appendChild(mark);
+              hits.push(mark);
+              lastIdx = pos + q.length;
+            }
+            if (lastIdx < val.length) frag.appendChild(document.createTextNode(val.slice(lastIdx)));
+            textNode.parentNode.replaceChild(frag, textNode);
+          });
+        });
+
+        state.searchHits = hits;
+        el.btnSearchClear.classList.remove('hidden');
+        el.searchMatchCount.classList.remove('hidden');
+
+        if (hits.length > 0) {
+          el.btnSearchNext.classList.remove('hidden');
+          jumpToSearchHit(0);
+        } else {
+          el.btnSearchNext.classList.add('hidden');
+          el.searchMatchCount.textContent = '0/0';
+        }
+      }
+
+      function scrollInsideViewport(targetEl) {
+        if (!targetEl) return;
+        const container = el.diffViewport;
+        const cRect = container.getBoundingClientRect();
+        const tRect = targetEl.getBoundingClientRect();
+        const offsetTop = tRect.top - cRect.top + container.scrollTop;
+        const targetScroll = Math.max(0, offsetTop - container.clientHeight / 2 + tRect.height / 2);
+        container.scrollTo({ top: targetScroll, behavior: 'smooth' });
+      }
+
+      function jumpToSearchHit(idx) {
+        if (state.searchHits.length === 0) return;
+        state.searchHits.forEach(m => m.classList.remove('search-hit-active'));
+        const nextIdx = (idx + state.searchHits.length) % state.searchHits.length;
+        state.searchHitIdx = nextIdx;
+        const activeMark = state.searchHits[nextIdx];
+        activeMark.classList.add('search-hit-active');
+        el.searchMatchCount.textContent = `${nextIdx + 1}/${state.searchHits.length}`;
+        scrollInsideViewport(activeMark);
+      }
+
+      // =========================================
+      // 快速變更清單與審閱勾選追蹤
+      // =========================================
+      function renderChangesList() {
+        const filtered = state.hunks
+          .map((h, origIdx) => ({ h, origIdx }))
+          .filter(({ h }) => state.hunkFilter === 'all' || h.type === state.hunkFilter);
+
+        if (filtered.length === 0) {
+          el.changesList.innerHTML = `<div class="py-12 text-center text-xs text-slate-400">${state.hunks.length === 0 ? '尚無差異紀錄' : '此分類無變更項目'}</div>`;
+          return;
+        }
+
+        const badgeMap = {
+          mod: '<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-800">修改</span>',
+          add: '<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-emerald-100 text-emerald-800">新增</span>',
+          del: '<span class="px-1.5 py-0.5 rounded text-[10px] font-bold bg-rose-100 text-rose-800">刪除</span>'
+        };
+
+        el.changesList.innerHTML = filtered
+          .map(({ h, origIdx }) => {
+            const preview = (h.previewB || h.previewA || '(空白行)').slice(0, 48);
+            const isReviewed = state.reviewedKeys.has(h.reviewKey);
+            const isActive = origIdx === state.currentHunkIdx;
+            const cardCls = isActive
+              ? 'bg-indigo-50/80 border-indigo-300'
+              : isReviewed
+                ? 'bg-slate-50/80 border-slate-200/80 opacity-80 hover:opacity-100'
+                : 'bg-white border-slate-200/70 hover:bg-slate-50';
+
+            return `
+              <div data-hunk-idx="${origIdx}" class="change-item-card p-2.5 rounded-xl border transition cursor-pointer ${cardCls}">
+                <div class="flex items-center justify-between gap-1.5 mb-1">
+                  <div class="flex items-center gap-1.5 min-w-0">
+                    <span class="text-[11px] font-bold text-slate-500 tabular-nums shrink-0">#${h.id}</span>
+                    ${badgeMap[h.type]}
+                    <span class="text-[11px] text-slate-400 tabular-nums truncate">${escapeHtml(h.subtitle)}</span>
+                  </div>
+                  <button type="button" data-review-key="${escapeHtml(h.reviewKey)}" title="${isReviewed ? '取消已審閱標記' : '標記為已審閱'}" class="review-toggle-btn shrink-0 h-6 px-1.5 rounded-md text-[10px] font-semibold inline-flex items-center gap-0.5 border transition cursor-pointer ${isReviewed ? 'bg-emerald-600 text-white border-emerald-600' : 'bg-white text-slate-500 border-slate-300 hover:border-emerald-500 hover:text-emerald-700'}">
+                    <svg class="w-3 h-3" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24">
+                      <path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7" />
+                    </svg>
+                    <span>${isReviewed ? '已閱' : '待閱'}</span>
+                  </button>
+                </div>
+                <div class="text-xs ${isReviewed ? 'line-through text-slate-400' : 'text-slate-700'} truncate">${escapeHtml(preview)}</div>
+              </div>
+            `;
+          })
+          .join('');
+
+        el.changesList.querySelectorAll('.change-item-card').forEach((card) => {
+          card.addEventListener('click', () => {
+            const idx = Number(card.getAttribute('data-hunk-idx'));
+            if (window.innerWidth < 768) switchMobileTab('diff');
+            requestAnimationFrame(() => jumpToHunk(idx));
+          });
+        });
+
+        el.changesList.querySelectorAll('.review-toggle-btn').forEach((btn) => {
+          btn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            const key = btn.getAttribute('data-review-key');
+            if (state.reviewedKeys.has(key)) state.reviewedKeys.delete(key);
+            else state.reviewedKeys.add(key);
+            updateStats(state.stats.similarity, state.stats.hunks, state.stats.added, state.stats.removed, state.stats.modified, state.stats.cellChanges);
+            renderChangesList();
+          });
+        });
+      }
+
+      function jumpToHunk(idx) {
+        if (state.hunks.length === 0) return;
+        const targetIdx = (idx + state.hunks.length) % state.hunks.length;
+        state.currentHunkIdx = targetIdx;
+        const hunkId = state.hunks[targetIdx].id;
+
+        el.diffViewport.querySelectorAll('.hunk-active').forEach((n) => n.classList.remove('hunk-active'));
+        const targets = el.diffViewport.querySelectorAll(`[data-hunk="${hunkId}"]`);
+        if (targets.length > 0) {
+          targets.forEach((t) => t.classList.add('hunk-active'));
+          scrollInsideViewport(targets[0]);
+        }
+
+        updateHunkIndicator();
+        renderChangesList();
+      }
+
+      function updateHunkIndicator() {
+        const total = state.hunks.length;
+        const current = total === 0 ? 0 : state.currentHunkIdx + 1;
+        el.hunkIndicator.textContent = `${current} / ${total}`;
+        document.getElementById('btn-prev-hunk').disabled = total === 0;
+        document.getElementById('btn-next-hunk').disabled = total === 0;
+      }
+
+      // =========================================
+      // 匯出引擎 (Excel .xlsx / 摘要 / Markdown / HTML / 列印)
+      // =========================================
+      function exportExcelReport() {
+        if (!window.XLSX) {
+          showToast('SheetJS 函式庫尚未載入', 'error');
+          return;
+        }
+        if (state.excel.sheetsDiff.length === 0) {
+          showToast('目前沒有可匯出的 Excel 比對結果。', 'warning');
+          return;
+        }
+
+        const wb = XLSX.utils.book_new();
+        const now = new Date().toLocaleString('zh-TW');
+
+        // 1. 差異總覽工作表
+        const summaryAoa = [
+          ['Excel 多工作表差異比對審閱報告'],
+          ['原版本 A', state.fileNameA],
+          ['新版本 B', state.fileNameB],
+          ['匯出時間', now],
+          [],
+          ['工作表名稱', '狀態', '相似度(%)', '總列數', '異動列數', '新增列', '刪除列', '修改列', '異動儲存格', '已審閱數']
+        ];
+
+        const detailAoa = [
+          ['工作表', '異動狀態', '主鍵 / 列號', '原列號', '新列號', '異動欄位', '原版本 A', '新版本 B', '數值差額', '變動幅度(%)', '審閱狀態']
+        ];
+
+        state.excel.sheetsDiff.forEach((sh) => {
+          const revCnt = sh.hunks.filter(h => state.reviewedKeys.has(h.reviewKey)).length;
+          const stLabel = sh.status === 'added' ? '僅新版' : sh.status === 'removed' ? '僅舊版' : sh.status === 'modified' ? '有異動' : '無異動';
+          summaryAoa.push([
+            sh.name, stLabel, sh.stats.similarity, sh.rows.length, sh.stats.hunks,
+            sh.stats.added, sh.stats.removed, sh.stats.modified, sh.stats.cellChanges, `${revCnt}/${sh.stats.hunks}`
+          ]);
+
+          sh.rows.forEach((r) => {
+            if (r.type === 'equal') return;
+            const revLabel = state.reviewedKeys.has(r.reviewKey) ? '已審閱' : '待審閱';
+            if (r.type === 'add' || r.type === 'del') {
+              const rowPreview = r.cells.map(c => `${c.colName}:${r.type === 'add' ? c.valB : c.valA}`).join(' | ');
+              detailAoa.push([
+                sh.name, r.type === 'add' ? '新增列' : '刪除列', r.keyDisplay,
+                r.rowIdxA ?? '', r.rowIdxB ?? '', '(整列)',
+                r.type === 'del' ? rowPreview : '', r.type === 'add' ? rowPreview : '',
+                '', '', revLabel
+              ]);
+            } else {
+              r.cells.forEach((c) => {
+                if (c.status === 'equal') return;
+                detailAoa.push([
+                  sh.name, '儲存格修改', r.keyDisplay, r.rowIdxA ?? '', r.rowIdxB ?? '', c.colName,
+                  c.valA, c.valB, c.delta ? c.delta.diff : '', c.delta && c.delta.pct !== null ? `${c.delta.pct}%` : '', revLabel
+                ]);
+              });
+            }
+          });
+        });
+
+        const wsSummary = XLSX.utils.aoa_to_sheet(summaryAoa);
+        wsSummary['!cols'] = [{ wch: 24 }, { wch: 12 }, { wch: 12 }, { wch: 10 }, { wch: 10 }, { wch: 10 }, { wch: 10 }, { wch: 10 }, { wch: 12 }, { wch: 12 }];
+        XLSX.utils.book_append_sheet(wb, wsSummary, '差異總覽');
+
+        const wsDetail = XLSX.utils.aoa_to_sheet(detailAoa);
+        wsDetail['!cols'] = [{ wch: 20 }, { wch: 12 }, { wch: 18 }, { wch: 8 }, { wch: 8 }, { wch: 16 }, { wch: 24 }, { wch: 24 }, { wch: 12 }, { wch: 12 }, { wch: 10 }];
+        XLSX.utils.book_append_sheet(wb, wsDetail, '異動明細清單');
+
+        // 3. 各工作表完整對照分頁
+        const usedSheetNames = new Set(['差異總覽', '異動明細清單']);
+        state.excel.sheetsDiff.forEach((sh) => {
+          const aoa = [
+            ['比對狀態', '原列號', '新列號', ...sh.columns.map(c => c.name)]
+          ];
+          sh.rows.forEach((r) => {
+            const st = r.type === 'add' ? '新增' : r.type === 'del' ? '刪除' : r.type === 'mod' ? '修改' : '未變更';
+            const rowVals = r.cells.map((c) => {
+              if (c.status === 'equal') return c.valB || c.valA;
+              if (c.status === 'add') return `[+] ${c.valB}`;
+              if (c.status === 'del') return `[-] ${c.valA}`;
+              const dStr = c.delta ? ` (${c.delta.text})` : '';
+              return `${c.valA} → ${c.valB}${dStr}`;
+            });
+            aoa.push([st, r.rowIdxA ?? '', r.rowIdxB ?? '', ...rowVals]);
+          });
+          const ws = XLSX.utils.aoa_to_sheet(aoa);
+          ws['!cols'] = [{ wch: 10 }, { wch: 8 }, { wch: 8 }, ...sh.columns.map(() => ({ wch: 22 }))];
+          let safeName = sh.name.replace(/[:\\/?*\[\]]/g, '_').slice(0, 26);
+          let finalName = `比對_${safeName}`;
+          let idx = 2;
+          while (usedSheetNames.has(finalName)) finalName = `比對_${safeName.slice(0, 23)}_${idx++}`;
+          usedSheetNames.add(finalName);
+          XLSX.utils.book_append_sheet(wb, ws, finalName);
+        });
+
+        XLSX.writeFile(wb, `excel-diff-report-${new Date().toISOString().slice(0, 10)}.xlsx`);
+        showToast('已匯出完整 Excel 異動報告 (.xlsx)，含總覽、異動明細與各表對照！', 'success');
+      }
+
+      function buildSummaryLines(markdown = false) {
+        const s = state.stats;
+        const rev = state.hunks.filter(h => state.reviewedKeys.has(h.reviewKey)).length;
+
+        if (state.compareEngine === 'excel' && state.excel.sheetsDiff.length > 0) {
+          const lines = markdown
+            ? [
+                `# Excel 差異比對審閱報告`, ``,
+                `- **原版本 A**：${state.fileNameA}`,
+                `- **新版本 B**：${state.fileNameB}`,
+                `- **比對時間**：${new Date().toLocaleString('zh-TW')}`,
+                ``
+              ]
+            : [
+                `【Excel 多工作表差異比對摘要】`,
+                `原版本 A：${state.fileNameA}`,
+                `新版本 B：${state.fileNameB}`,
+                `----------------------------------------`
+              ];
+
+          state.excel.sheetsDiff.forEach((sh) => {
+            lines.push(markdown
+              ? `## 工作表：${sh.name}（相似度 ${sh.stats.similarity}%｜+${sh.stats.added} / -${sh.stats.removed} / ~${sh.stats.modified}｜異動格 ${sh.stats.cellChanges}）`
+              : `■ 工作表：${sh.name}（相似度 ${sh.stats.similarity}%｜+${sh.stats.added} / -${sh.stats.removed} / ~${sh.stats.modified}）`);
+            if (sh.hunks.length === 0) {
+              lines.push(markdown ? `> 無任何異動。` : `  無任何異動。`);
+            } else {
+              sh.hunks.forEach((h) => {
+                const isRev = state.reviewedKeys.has(h.reviewKey);
+                const lbl = h.type === 'mod' ? '修改' : h.type === 'add' ? '新增' : '刪除';
+                lines.push(markdown
+                  ? `- ${isRev ? '[x]' : '[ ]'} **${h.keyDisplay} [${lbl}]** (${h.subtitle})`
+                  : `  ${h.id}. ${isRev ? '[已閱]' : '[待閱]'}[${lbl}] ${h.keyDisplay} (${h.subtitle})`);
+                if (h.type === 'mod') {
+                  h.cells.filter(c => c.status !== 'equal').forEach(c => {
+                    const d = c.delta ? ` (${c.delta.text})` : '';
+                    lines.push(markdown
+                      ? `  - ${c.colName}：\`${c.valA}\` → \`${c.valB}\`${d}`
+                      : `     • ${c.colName}：${c.valA} → ${c.valB}${d}`);
+                  });
+                }
+              });
+            }
+            lines.push('');
+          });
+          return lines.join('\n').trim();
+        }
+
+        if (markdown) {
+          const lines = [
+            `# 文件差異比對審閱報告`, ``,
+            `- **原版本 A**：${state.fileNameA}`,
+            `- **新版本 B**：${state.fileNameB}`,
+            `- **比對時間**：${new Date().toLocaleString('zh-TW')}`,
+            `- **相似度**：${s.similarity}%｜**變更區塊**：${s.hunks} 處（新增 +${s.added}、刪除 -${s.removed}、修改 ~${s.modified}）｜**已審閱**：${rev}/${s.hunks}`,
+            ``, `## 變更明細`
+          ];
+          if (state.hunks.length === 0) lines.push(`> 兩份文件內容完全一致，無差異項目。`);
+          else {
+            state.hunks.forEach((h) => {
+              const check = state.reviewedKeys.has(h.reviewKey) ? '[x]' : '[ ]';
+              const label = h.type === 'mod' ? '修改' : h.type === 'add' ? '新增' : '刪除';
+              lines.push(`- ${check} **#${h.id} [${label}]** (${h.subtitle})`);
+              if (h.previewA) lines.push(`  - 原：\`${h.previewA.replace(/`/g, "'")}\``);
+              if (h.previewB) lines.push(`  - 新：\`${h.previewB.replace(/`/g, "'")}\``);
+            });
+          }
+          return lines.join('\n');
+        }
+
+        const lines = [
+          `【文件差異比對摘要】`,
+          `原版本 A：${state.fileNameA}`,
+          `新版本 B：${state.fileNameB}`,
+          `相似度：${s.similarity}%｜變更：${s.hunks} 處（新增 +${s.added}、刪除 -${s.removed}、修改 ~${s.modified}）｜已審閱：${rev}/${s.hunks}`,
+          `----------------------------------------`
+        ];
+        if (state.hunks.length === 0) lines.push('兩份文件內容完全一致，無差異項目。');
+        else {
+          state.hunks.forEach((h) => {
+            const mark = state.reviewedKeys.has(h.reviewKey) ? '[已閱]' : '[待閱]';
+            const label = h.type === 'mod' ? '修改' : h.type === 'add' ? '新增' : '刪除';
+            lines.push(`${h.id}. ${mark}[${label}] (${h.subtitle})`);
+            if (h.previewA) lines.push(`   - 原：${h.previewA.slice(0, 90)}`);
+            if (h.previewB) lines.push(`   + 新：${h.previewB.slice(0, 90)}`);
+          });
+        }
+        return lines.join('\n');
+      }
+
+      async function copySummary() {
+        if ((state.compareEngine === 'text' && state.rows.length === 0) || (state.compareEngine === 'excel' && state.excel.sheetsDiff.length === 0)) {
+          showToast('目前沒有可複製的比對結果。', 'warning');
+          return;
+        }
+        const text = buildSummaryLines(false);
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) await navigator.clipboard.writeText(text);
+          else throw new Error('fallback');
+          showToast('已複製修改摘要，可直接貼至 Email 或 LINE！', 'success');
+        } catch (_) {
+          const temp = document.createElement('textarea');
+          temp.value = text;
+          temp.style.position = 'fixed';
+          temp.style.opacity = '0';
+          document.body.appendChild(temp);
+          temp.select();
+          try { document.execCommand('copy'); showToast('已複製修改摘要！', 'success'); }
+          catch (err) { showToast('複製失敗，請手動複製。', 'error'); }
+          document.body.removeChild(temp);
+        }
+      }
+
+      function exportMarkdown() {
+        if ((state.compareEngine === 'text' && state.rows.length === 0) || (state.compareEngine === 'excel' && state.excel.sheetsDiff.length === 0)) {
+          showToast('目前沒有可匯出的比對結果。', 'warning');
+          return;
+        }
+        const md = buildSummaryLines(true);
+        const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `diff-summary-${new Date().toISOString().slice(0, 10)}.md`;
+        a.click();
+        URL.revokeObjectURL(url);
+        showToast('已下載 Markdown 差異清單 (.md)！', 'success');
+      }
+
+      function exportHtmlReport() {
+        if ((state.compareEngine === 'text' && state.rows.length === 0) || (state.compareEngine === 'excel' && state.excel.sheetsDiff.length === 0)) {
+          showToast('目前沒有可匯出的比對結果。', 'warning');
+          return;
+        }
+        const now = new Date().toLocaleString('zh-TW');
+        const s = state.stats;
+        let bodyContent = '';
+
+        if (state.compareEngine === 'excel') {
+          bodyContent = state.excel.sheetsDiff.map((sh) => {
+            const ths = sh.columns.map(c => `<th>${escapeHtml(c.name)}</th>`).join('');
+            const trs = sh.rows.map((r) => {
+              const st = r.type === 'add' ? '新增' : r.type === 'del' ? '刪除' : r.type === 'mod' ? '修改' : '未變更';
+              const rowCls = r.type === 'add' ? 'add' : r.type === 'del' ? 'del' : '';
+              const tds = r.cells.map(c => `<td class="${c.status === 'mod' ? 'mod' : ''}">${renderCellDiffHtml(c)}</td>`).join('');
+              return `<tr class="${rowCls}"><td><strong>${st}</strong></td>${tds}</tr>`;
+            }).join('');
+            return `
+              <div class="card" style="margin-bottom:20px">
+                <div class="header"><strong>工作表：${escapeHtml(sh.name)}</strong>（相似度 ${sh.stats.similarity}%｜+${sh.stats.added} / -${sh.stats.removed} / ~${sh.stats.modified}｜異動格 ${sh.stats.cellChanges}）</div>
+                <div style="overflow-x:auto"><table><thead><tr><th>狀態</th>${ths}</tr></thead><tbody>${trs}</tbody></table></div>
+              </div>`;
+          }).join('');
+        } else {
+          let tableRows = '';
+          for (const r of state.rows) {
+            const leftCls = r.type === 'del' || r.type === 'mod' ? 'del' : r.type === 'add' ? 'empty' : '';
+            const rightCls = r.type === 'add' || r.type === 'mod' ? 'add' : r.type === 'del' ? 'empty' : '';
+            tableRows += `<tr><td class="ln ${leftCls}">${r.lineA ?? ''}</td><td class="${leftCls}">${r.htmlA || '&nbsp;'}</td><td class="ln ${rightCls}">${r.lineB ?? ''}</td><td class="${rightCls}">${r.htmlB || '&nbsp;'}</td></tr>`;
+          }
+          bodyContent = `<div class="card"><table><thead><tr><th style="width:42px">#</th><th>原版本 A</th><th style="width:42px">#</th><th>新版本 B</th></tr></thead><tbody>${tableRows}</tbody></table></div>`;
+        }
+
+        const reportHtml = `<!DOCTYPE html><html lang="zh-Hant"><head><meta charset="UTF-8"><title>差異比對報告</title><style>
+          body{font-family:"Noto Sans TC","Microsoft JhengHei",sans-serif;background:#f1f5f9;color:#0f172a;margin:24px;}
+          .top{background:#fff;border:1px solid #cbd5e1;border-radius:14px;padding:16px 20px;margin-bottom:18px;}
+          .card{background:#fff;border:1px solid #cbd5e1;border-radius:14px;overflow:hidden;box-shadow:0 2px 8px rgba(15,23,42,.05);}
+          .header{padding:12px 16px;border-bottom:1px solid #e2e8f0;background:#f8fafc;font-size:13px;}
+          table{width:100%;border-collapse:collapse;font-family:monospace,"Noto Sans TC";font-size:12.5px;}
+          th{background:#f8fafc;border-bottom:1px solid #cbd5e1;border-right:1px solid #e2e8f0;padding:8px 10px;text-align:left;font-size:12px;}
+          td{border-bottom:1px solid #f1f5f9;border-right:1px solid #f1f5f9;padding:5px 8px;vertical-align:top;white-space:pre-wrap;overflow-wrap:anywhere;}
+          .ln{width:42px;text-align:right;color:#94a3b8;background:#f8fafc;}
+          .del{background:#fff1f2;color:#9f1239;} .add{background:#ecfdf5;color:#065f46;} .mod{background:#fffbeb;} .empty{background:#f8fafc;}
+          .diff-char-del{background:#fecdd3;color:#881337;font-weight:bold;text-decoration:line-through;padding:0 2px;border-radius:2px;}
+          .diff-char-add{background:#a7f3d0;color:#064e3b;font-weight:bold;padding:0 2px;border-radius:2px;}
+        </style></head><body>
+          <div class="top">
+            <h1 style="margin:0 0 6px;font-size:18px">文件／Excel 差異比對審閱報告</h1>
+            <div style="font-size:12px;color:#475569;line-height:1.7">原版本 A：${escapeHtml(state.fileNameA)} ｜ 新版本 B：${escapeHtml(state.fileNameB)}<br>匯出時間：${now} ｜ 相似度：<strong>${s.similarity}%</strong> ｜ 變更：${s.hunks} 筆 (+${s.added} / -${s.removed} / ~${s.modified})</div>
+          </div>
+          ${bodyContent}
+        </body></html>`;
+
+        const blob = new Blob([reportHtml], { type: 'text/html;charset=utf-8' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `diff-report-${new Date().toISOString().slice(0, 10)}.html`;
+        a.click();
+        URL.revokeObjectURL(url);
+        showToast('已下載獨立離線 HTML 差異報告！', 'success');
+      }
+
+      function triggerPrint() {
+        if ((state.compareEngine === 'text' && state.rows.length === 0) || (state.compareEngine === 'excel' && state.excel.sheetsDiff.length === 0)) {
+          showToast('目前沒有可列印的比對結果。', 'warning');
+          return;
+        }
+        document.getElementById('print-meta-files').textContent = `原版本 A：${state.fileNameA}　vs　新版本 B：${state.fileNameB}`;
+        document.getElementById('print-meta-time').textContent = `列印時間：${new Date().toLocaleString('zh-TW')}`;
+        const s = state.stats;
+        document.getElementById('print-meta-stats').textContent = `相似度 ${s.similarity}%｜變更 ${s.hunks} 筆 (+${s.added} / -${s.removed} / ~${s.modified})`;
+        window.print();
+      }
+
+      // =========================================
+      // 內建台灣情境範例庫 (含多工作表 Excel 範例)
+      // =========================================
+      const SAMPLES = {
+        inventory: {
+          engine: 'excel',
+          label: '藥品採購清冊（Excel 多工作表）',
+          nameA: '2026Q1_常備藥品採購清冊.xlsx',
+          nameB: '2026Q2_常備藥品採購清冊.xlsx',
+          wbA: {
+            sheets: [
+              {
+                name: '常備藥品採購規格',
+                rows: [
+                  ['院內碼', '藥品商品名', '成分與規格', '健保價(元)', '安全庫存', '供應廠商'],
+                  ['MED001', 'Eliquis', 'Apixaban 5mg Tab', '36.2', '1200', '必治妥施貴寶'],
+                  ['MED002', 'Xarelto', 'Rivaroxaban 15mg Tab', '54.0', '800', '台灣拜耳'],
+                  ['MED003', 'Lantus SoloStar', 'Insulin Glargine 300IU/3mL', '342.0', '150', '賽諾菲'],
+                  ['MED004', 'Augmentin', 'Amoxicillin/Clavulanate 1g', '12.5', '2500', '荷商葛蘭素史克'],
+                  ['MED005', 'Cravit', 'Levofloxacin 500mg Tab', '28.0', '900', '台灣第一三共'],
+                  ['MED007', 'Glucophage', 'Metformin 500mg Tab', '1.8', '6000', '台灣默克']
+                ]
+              },
+              {
+                name: '冷藏高警訊藥品',
+                rows: [
+                  ['院內碼', '藥品商品名', '儲存溫度', '開封效期(天)', '單價(元)', '盤點庫存'],
+                  ['COLD01', 'NovoRapid FlexPen', '2-8°C', '28', '285', '120'],
+                  ['COLD02', 'Humalog KwikPen', '2-8°C', '28', '290', '95'],
+                  ['COLD03', 'Prolia 60mg/mL', '2-8°C', '14', '5420', '30']
+                ]
+              }
+            ]
+          },
+          wbB: {
+            sheets: [
+              {
+                name: '常備藥品採購規格',
+                rows: [
+                  ['院內碼', '藥品商品名', '成分與規格', '健保價(元)', '安全庫存', '供應廠商', '採購備註'],
+                  ['MED002', 'Xarelto', 'Rivaroxaban 15mg Tab', '54', '800', '台灣拜耳', ''],
+                  ['MED001', 'Eliquis', 'Apixaban 5mg Tab', '34.8', '1500', '必治妥施貴寶', 'Q2健保調價'],
+                  ['MED003', 'Toujeo SoloStar', 'Insulin Glargine 450IU/1.5mL', '418.0', '180', '賽諾菲', '改換高濃度筆針'],
+                  ['MED004', 'Augmentin', 'Amoxicillin/Clavulanate 1g', '11.8', '3000', '荷商葛蘭素史克', '增量備貨'],
+                  ['MED005', 'Cravit', 'Levofloxacin 500mg Tab', '28.0', '900', '台灣第一三共', ''],
+                  ['MED006', 'Jardiance', 'Empagliflozin 10mg Tab', '27.5', '1000', '台灣百靈佳殷格翰', '新進品項']
+                ]
+              },
+              {
+                name: '冷藏高警訊藥品',
+                rows: [
+                  ['院內碼', '藥品商品名', '儲存溫度', '開封效期(天)', '單價(元)', '盤點庫存'],
+                  ['COLD01', 'NovoRapid FlexPen', '2-8°C', '28', '285', '145'],
+                  ['COLD02', 'Humalog KwikPen', '2-8°C', '28', '290', '95'],
+                  ['COLD03', 'Prolia 60mg/mL', '2-8°C', '30', '5180', '42'],
+                  ['COLD04', 'Ozempic 1mg', '2-8°C', '56', '3450', '60']
+                ]
+              }
+            ]
+          }
+        },
+        sop: {
+          engine: 'text',
+          label: '藥局 SOP 改版',
+          nameA: '藥局高警訊藥品調劑作業_SOP_v2.1.docx',
+          nameB: '藥局高警訊藥品調劑作業_SOP_v2.2.docx',
+          textA: `藥劑科標準作業程序書 (SOP)
+文件編號：PHARM-SOP-014
+版次：v2.1　生效日期：2025/01/01
+
+一、目的
+為確保高警訊藥品（High-Alert Medications）於調劑、核對及發藥過程之用藥安全，特訂定本作業程序。
+
+二、適用範圍
+本院門診、急診及住院藥局所有執業藥師與實習藥學生。
+
+三、作業規範
+1. 調劑口服抗凝血劑（如 Warfarin 5mg）時，應由單一藥師核對處方箋與藥袋標示後即可交付病人。
+2. 靜脈注射用高濃度氯化鉀（15% KCl 10mL/Amp）須單獨存放於紅色警示專區，嚴禁直接靜脈推注。
+3. 門診胰島素筆針（如 Lantus SoloStar）發藥前應提醒病人未開封前須冷藏於 2-8°C，開封後室溫保存期限為 30 日。
+4. 兒童退燒藥水（Acetaminophen 24mg/mL）劑量核對標準為每次 10-15 mg/kg，每日最高劑量不得超過 4000mg。
+5. 遇處方劑量異常（超過成人極量）時，藥師得致電開方醫師確認，並於系統留存紀錄。`,
+          textB: `藥劑科標準作業程序書 (SOP)
+文件編號：PHARM-SOP-014
+版次：v2.2　生效日期：2026/03/01
+
+一、目的
+為確保高警訊藥品（High-Alert Medications）於調劑、雙重核對及發藥過程之用藥安全，特訂定本作業程序。
+
+二、適用範圍
+本院門診、急診、住院藥局及化療調配室所有執業藥師與實習藥學生。
+
+三、作業規範
+1. 調劑口服抗凝血劑（如 Warfarin 5mg 或 DOAC 類藥品）時，應落實獨立雙重核對（Independent Double Check）處方箋、腎功能與藥袋標示後始可交付病人。
+2. 靜脈注射用高濃度氯化鉀（15% KCl 10mL/Amp）須單獨上鎖存放於紅色警示專區，嚴禁直接靜脈推注。
+3. 門診胰島素筆針（如 Lantus SoloStar）發藥前應提醒病人未開封前須冷藏於 2-8°C，開封後室溫（30°C以下）保存期限為 28 日。
+4. 兒童退燒藥水（Acetaminophen 24mg/mL）劑量核對標準為每次 10-15 mg/kg，成人每日最高劑量不得超過 4000mg，兒童每日不得超過 75mg/kg。
+5. 遇處方劑量異常（超過極量或腎功能禁忌）時，藥師應立即致電開方醫師確認，並於醫令系統留存干預紀錄。
+6. 每季應針對高警訊藥品調劑錯誤事件進行根因分析（RCA）並於科會檢討。`
+        },
+        contract: {
+          engine: 'text',
+          label: '合約條款修訂',
+          nameA: '軟體系統維護合約書_初稿.pdf',
+          nameB: '軟體系統維護合約書_法務修訂版.docx',
+          textA: `系統維護與技術支援服務合約書
+
+第一條（合約期間）
+本合約有效期間自民國 115 年 1 月 1 日起至民國 115 年 12 月 31 日止，共計一年。期滿前 30 日若雙方均無異議，本合約自動展延一年。
+
+第二條（維護費用與付款方式）
+本合約年度維護費用總計新台幣 500,000 元整（未稅）。甲方應於收到乙方發票後 30 日內以匯款方式支付。
+
+第三條（服務水準協議 SLA）
+乙方接獲甲方系統異常通報後，應於 4 小時內回應，並於 24 小時內完成修復。若因不可抗力因素致無法如期修復，乙方得免除違約責任。
+
+第四條（保密義務）
+雙方因履行本合約所知悉之他方機密資訊，於合約存續期間及終止後 2 年內均負保密義務，不得向第三人揭露。
+
+第五條（管轄法院）
+因本合約所生之爭議，雙方同意以臺灣臺北地方法院為第一審管轄法院。`,
+          textB: `系統維護與技術支援服務合約書
+
+第一條（合約期間）
+本合約有效期間自民國 115 年 1 月 1 日起至民國 115 年 12 月 31 日止，共計一年。期滿前 60 日若雙方未以書面通知不續約，本合約得經雙方書面合意展延一年。
+
+第二條（維護費用與付款方式）
+本合約年度維護費用總計新台幣 450,000 元整（含稅）。甲方應於驗收合格並收到乙方發票後 15 日內以匯款方式支付。
+
+第三條（服務水準協議 SLA）
+乙方接獲甲方系統重大異常通報後，應於 2 小時內回應，並於 12 小時內完成修復或提供替代方案。若因不可抗力因素致無法如期修復，乙方應即時通知甲方並檢附證明文件，始得免除違約責任。
+
+第四條（保密義務與個人資料保護）
+雙方因履行本合約所知悉之他方機密資訊及個人資料，於合約存續期間及終止後 5 年內均負保密義務，非經他方事前書面同意，不得向第三人揭露。
+
+第五條（管轄法院）
+因本合約所生之爭議，雙方應先本誠信原則協商解決；協商不成時，同意以臺灣臺北地方法院為第一審管轄法院。`
+        }
+      };
+
+      function loadSample(key) {
+        const sample = SAMPLES[key];
+        if (!sample) return;
+
+        state.fileNameA = sample.nameA;
+        state.fileNameB = sample.nameB;
+        state.fileObjA = null;
+        state.fileObjB = null;
+        state.hasFileA = true;
+        state.hasFileB = true;
+
+        if (sample.engine === 'excel') {
+          state.workbookA = sample.wbA;
+          state.workbookB = sample.wbB;
+          state.textA = workbookToFlatText(sample.wbA);
+          state.textB = workbookToFlatText(sample.wbB);
+          state.compareEngine = 'excel';
+          state.excel.activeSheet = '';
+          state.excel.keyColName = '__AUTO__';
+          state.excel.headerRowIdx = 0;
+        } else {
+          state.workbookA = null;
+          state.workbookB = null;
+          state.textA = sample.textA;
+          state.textB = sample.textB;
+          state.compareEngine = 'text';
+        }
+
+        el.textareaA.value = state.textA;
+        el.textareaB.value = state.textB;
+        el.metaA.textContent = sample.nameA;
+        el.metaB.textContent = sample.nameB;
+
+        updateMetaDisplay();
+        syncEngineButtons();
+        runComparison();
+        showToast(`已載入範例：${sample.label}`, 'success');
+        if (window.innerWidth < 768) switchMobileTab('diff');
+      }
+
+      // =========================================
+      // 版面與狀態同步 (Responsive Shell)
+      // =========================================
+      function syncEngineButtons() {
+        const isExcel = state.compareEngine === 'excel';
+        document.querySelectorAll('.engine-btn').forEach((btn) => {
+          const active = btn.getAttribute('data-engine') === state.compareEngine;
+          btn.classList.toggle('bg-white', active);
+          btn.classList.toggle('text-slate-900', active);
+          btn.classList.toggle('font-semibold', active);
+          btn.classList.toggle('shadow-sm', active);
+          btn.classList.toggle('text-slate-600', !active);
+          btn.classList.toggle('font-medium', !active);
+        });
+
+        el.desktopTextViewSwitch.classList.toggle('md:inline-flex', !isExcel);
+        el.desktopTextViewSwitch.classList.toggle('hidden', true);
+        el.mobileTextViewSwitch.classList.toggle('hidden', isExcel);
+        el.mobileExcelViewSwitch.classList.toggle('hidden', !isExcel);
+
+        document.querySelectorAll('.excel-layout-btn').forEach((btn) => {
+          const active = btn.getAttribute('data-excel-layout') === state.excel.mobileLayout;
+          btn.classList.toggle('bg-white', active);
+          btn.classList.toggle('text-emerald-800', active);
+          btn.classList.toggle('font-semibold', active);
+          btn.classList.toggle('shadow-sm', active);
+          btn.classList.toggle('text-emerald-700/70', !active);
+          btn.classList.toggle('font-medium', !active);
+        });
+      }
+
+      function syncViewModeButtons() {
+        document.querySelectorAll('.view-mode-btn').forEach((btn) => {
+          const active = btn.getAttribute('data-view-mode') === state.viewMode;
+          btn.classList.toggle('bg-white', active);
+          btn.classList.toggle('text-slate-900', active);
+          btn.classList.toggle('font-semibold', active);
+          btn.classList.toggle('shadow-sm', active);
+          btn.classList.toggle('text-slate-600', !active);
+          btn.classList.toggle('font-medium', !active);
+        });
+      }
+
+      function syncFontSize(size) {
+        state.fontSize = size;
+        const map = { sm: '11.5px', md: '13px', lg: '14.5px' };
+        document.documentElement.style.setProperty('--diff-font-size', map[size] || '13px');
+        document.querySelectorAll('.font-size-btn').forEach((btn) => {
+          const active = btn.getAttribute('data-font-size') === size;
+          btn.classList.toggle('bg-white', active);
+          btn.classList.toggle('text-slate-900', active);
+          btn.classList.toggle('font-semibold', active);
+          btn.classList.toggle('shadow-sm', active);
+          btn.classList.toggle('text-slate-500', !active);
+          btn.classList.toggle('font-medium', !active);
+        });
+      }
+
+      function syncOptionCheckboxes() {
+        document.querySelectorAll('[data-opt]').forEach((cb) => {
+          const key = cb.getAttribute('data-opt');
+          if (key in state) cb.checked = Boolean(state[key]);
+        });
+        const activeCount = [
+          state.ignoreWhitespace,
+          state.ignoreCaseAndSpace,
+          state.ignorePunctuation,
+          state.normalizePdf
+        ].filter(Boolean).length;
+
+        if (activeCount > 0) {
+          el.activeFilterBadge.textContent = activeCount;
+          el.activeFilterBadge.classList.remove('hidden');
+        } else {
+          el.activeFilterBadge.classList.add('hidden');
+        }
+
+        const chip = document.getElementById('btn-only-diffs-chip');
+        const dot = document.getElementById('dot-only-diffs');
+        chip.classList.toggle('bg-indigo-600', state.onlyDiffs);
+        chip.classList.toggle('text-white', state.onlyDiffs);
+        chip.classList.toggle('border-indigo-600', state.onlyDiffs);
+        chip.classList.toggle('bg-slate-100', !state.onlyDiffs);
+        chip.classList.toggle('text-slate-700', !state.onlyDiffs);
+        chip.classList.toggle('border-slate-200', !state.onlyDiffs);
+        dot.classList.toggle('bg-white', state.onlyDiffs);
+        dot.classList.toggle('bg-slate-400', !state.onlyDiffs);
+      }
+
+      function switchMobileInputSide(side) {
+        state.mobileInputSide = side;
+        const isA = side === 'A';
+        if (window.innerWidth < 768) {
+          el.inputCardA.classList.toggle('hidden', !isA);
+          el.inputCardA.classList.toggle('flex', isA);
+          el.inputCardB.classList.toggle('hidden', isA);
+          el.inputCardB.classList.toggle('flex', !isA);
+        } else {
+          el.inputCardA.classList.remove('hidden');
+          el.inputCardA.classList.add('flex');
+          el.inputCardB.classList.remove('hidden');
+          el.inputCardB.classList.add('flex');
+        }
+        el.mobileSideA.classList.toggle('bg-white', isA);
+        el.mobileSideA.classList.toggle('text-slate-900', isA);
+        el.mobileSideA.classList.toggle('font-semibold', isA);
+        el.mobileSideA.classList.toggle('shadow-sm', isA);
+        el.mobileSideA.classList.toggle('text-slate-600', !isA);
+
+        el.mobileSideB.classList.toggle('bg-white', !isA);
+        el.mobileSideB.classList.toggle('text-slate-900', !isA);
+        el.mobileSideB.classList.toggle('font-semibold', !isA);
+        el.mobileSideB.classList.toggle('shadow-sm', !isA);
+        el.mobileSideB.classList.toggle('text-slate-600', isA);
+      }
+
+      function applyResponsiveLayout() {
+        const isMobile = window.innerWidth < 768;
+
+        if (!isMobile) {
+          el.sectionInput.classList.remove('hidden');
+          el.sectionInput.classList.add('flex');
+          el.sectionControls.classList.remove('hidden');
+          el.sectionControls.classList.add('flex');
+          el.sectionDiffWrapper.classList.remove('hidden');
+          el.sectionDiffWrapper.classList.add('flex');
+          el.sectionDiff.classList.remove('hidden');
+          el.sectionDiff.classList.add('flex');
+          el.sectionMobileTools.classList.add('hidden');
+          el.sectionMobileTools.classList.remove('flex');
+
+          if (state.sidebarOpen) {
+            el.sectionChanges.classList.remove('hidden');
+            el.sectionChanges.classList.add('md:flex');
+          } else {
+            el.sectionChanges.classList.add('hidden');
+            el.sectionChanges.classList.remove('md:flex');
+          }
+          el.inputGrid.classList.toggle('hidden', state.inputCollapsed);
+          switchMobileInputSide(state.mobileInputSide);
+          if (state.compareEngine === 'excel' && state.excel.sheetsDiff.length > 0) renderExcelDiffViewport();
+          return;
+        }
+
+        const tab = state.mobileTab;
+        el.inputGrid.classList.remove('hidden');
+        el.sectionInput.classList.toggle('hidden', tab !== 'input');
+        el.sectionInput.classList.toggle('flex', tab === 'input');
+        el.sectionControls.classList.toggle('hidden', tab !== 'diff');
+        el.sectionControls.classList.toggle('flex', tab === 'diff');
+        const showWrapper = tab === 'diff' || tab === 'changes';
+        el.sectionDiffWrapper.classList.toggle('hidden', !showWrapper);
+        el.sectionDiffWrapper.classList.toggle('flex', showWrapper);
+        el.sectionDiff.classList.toggle('hidden', tab !== 'diff');
+        el.sectionDiff.classList.toggle('flex', tab === 'diff');
+        el.sectionChanges.classList.toggle('hidden', tab !== 'changes');
+        el.sectionChanges.classList.toggle('flex', tab === 'changes');
+        el.sectionMobileTools.classList.toggle('hidden', tab !== 'tools');
+        el.sectionMobileTools.classList.toggle('flex', tab === 'tools');
+
+        document.querySelectorAll('.mobile-tab-btn').forEach((btn) => {
+          const active = btn.getAttribute('data-mobile-tab') === tab;
+          btn.classList.toggle('text-indigo-700', active);
+          btn.classList.toggle('font-semibold', active);
+          btn.classList.toggle('border-indigo-600', active);
+          btn.classList.toggle('text-slate-500', !active);
+          btn.classList.toggle('border-transparent', !active);
+        });
+
+        switchMobileInputSide(state.mobileInputSide);
+        if (state.compareEngine === 'excel' && state.excel.sheetsDiff.length > 0) renderExcelDiffViewport();
+      }
+
+      function switchMobileTab(tab) {
+        state.mobileTab = tab;
+        applyResponsiveLayout();
+      }
+
+      // =========================================
+      // 事件綁定
+      // =========================================
+      function setupDragAndDrop(zoneEl, side) {
+        ['dragenter', 'dragover'].forEach((evt) => {
+          zoneEl.addEventListener(evt, (e) => { e.preventDefault(); zoneEl.classList.add('drop-active'); });
+        });
+        ['dragleave', 'drop'].forEach((evt) => {
+          zoneEl.addEventListener(evt, (e) => { e.preventDefault(); zoneEl.classList.remove('drop-active'); });
+        });
+        zoneEl.addEventListener('drop', (e) => {
+          const files = e.dataTransfer?.files;
+          if (!files || files.length === 0) return;
+          if (files.length >= 2) {
+            handleFileUpload(files[0], 'A');
+            handleFileUpload(files[1], 'B');
+            showToast('偵測到 2 個檔案，已自動分別載入至原版本 A 與新版本 B！', 'info');
+          } else {
+            handleFileUpload(files[0], side);
+          }
+        });
+      }
+
+      setupDragAndDrop(el.dropA, 'A');
+      setupDragAndDrop(el.dropB, 'B');
+
+      el.fileA.addEventListener('change', (e) => { if (e.target.files[0]) handleFileUpload(e.target.files[0], 'A'); e.target.value = ''; });
+      el.fileB.addEventListener('change', (e) => { if (e.target.files[0]) handleFileUpload(e.target.files[0], 'B'); e.target.value = ''; });
+
+      el.encodingA.addEventListener('change', () => { if (state.fileObjA) handleFileUpload(state.fileObjA, 'A'); });
+      el.encodingB.addEventListener('change', () => { if (state.fileObjB) handleFileUpload(state.fileObjB, 'B'); });
+
+      const debouncedCompare = debounce(runComparison, 220);
+      el.textareaA.addEventListener('input', (e) => {
+        state.textA = e.target.value;
+        state.workbookA = null;
+        updateMetaDisplay();
+        debouncedCompare();
+      });
+      el.textareaB.addEventListener('input', (e) => {
+        state.textB = e.target.value;
+        state.workbookB = null;
+        updateMetaDisplay();
+        debouncedCompare();
+      });
+
+      document.querySelectorAll('[data-paste]').forEach((btn) => {
+        btn.addEventListener('click', async () => {
+          const side = btn.getAttribute('data-paste');
+          try {
+            const text = await navigator.clipboard.readText();
+            if (!text) { showToast('剪貼簿目前為空', 'warning'); return; }
+            const looksTabular = text.includes('\t') && text.trim().split('\n').length >= 2;
+            if (side === 'A') {
+              state.textA = text;
+              state.workbookA = looksTabular ? parseTextToWorkbook(text, '貼上工作表') : null;
+              state.hasFileA = false; state.fileObjA = null;
+              state.fileNameA = '原版本 A (剪貼簿)';
+              el.textareaA.value = text;
+            } else {
+              state.textB = text;
+              state.workbookB = looksTabular ? parseTextToWorkbook(text, '貼上工作表') : null;
+              state.hasFileB = false; state.fileObjB = null;
+              state.fileNameB = '新版本 B (剪貼簿)';
+              el.textareaB.value = text;
+            }
+            if (state.workbookA && state.workbookB) {
+              state.compareEngine = 'excel';
+              syncEngineButtons();
+            }
+            updateMetaDisplay();
+            runComparison();
+            showToast(`已貼上至${side === 'A' ? '原版本 A' : '新版本 B'}${looksTabular ? '（已偵測為表格）' : ''}`, 'success');
+          } catch (_) {
+            showToast('瀏覽器未授權直接讀取剪貼簿，請點擊輸入框後按 Ctrl+V 貼上。', 'warning');
+          }
+        });
+      });
+
+      document.querySelectorAll('[data-clear]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const side = btn.getAttribute('data-clear');
+          if (side === 'A') {
+            state.textA = ''; state.workbookA = null; state.fileObjA = null; state.hasFileA = false;
+            state.fileNameA = '原版本 A (手動輸入)'; el.textareaA.value = '';
+          } else {
+            state.textB = ''; state.workbookB = null; state.fileObjB = null; state.hasFileB = false;
+            state.fileNameB = '新版本 B (手動輸入)'; el.textareaB.value = '';
+          }
+          updateMetaDisplay();
+          runComparison();
+        });
+      });
+
+      // 範例與設定選單
+      document.getElementById('btn-sample-menu').addEventListener('click', (e) => {
+        e.stopPropagation();
+        el.sampleDropdown.classList.toggle('hidden');
+        el.settingsPopover.classList.add('hidden');
+      });
+      document.querySelectorAll('.sample-item-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          el.sampleDropdown.classList.add('hidden');
+          loadSample(btn.getAttribute('data-sample'));
+        });
+      });
+
+      document.getElementById('btn-settings-popover').addEventListener('click', (e) => {
+        e.stopPropagation();
+        el.settingsPopover.classList.toggle('hidden');
+        el.sampleDropdown.classList.add('hidden');
+      });
+
+      document.addEventListener('click', (e) => {
+        if (!document.getElementById('sample-menu-wrapper').contains(e.target)) el.sampleDropdown.classList.add('hidden');
+        if (!document.getElementById('settings-popover-wrapper').contains(e.target)) el.settingsPopover.classList.add('hidden');
+      });
+
+      document.getElementById('btn-offline-info').addEventListener('click', () => {
+        showToast('本工具 100% 於您的瀏覽器本機解析檔案與計算差異，所有機密 SOP、合約與 Excel 資料絕不上傳伺服器。', 'success');
+      });
+
+      // A/B 互換
+      document.getElementById('btn-swap').addEventListener('click', () => {
+        [state.textA, state.textB] = [state.textB, state.textA];
+        [state.workbookA, state.workbookB] = [state.workbookB, state.workbookA];
+        [state.fileNameA, state.fileNameB] = [state.fileNameB, state.fileNameA];
+        [state.fileObjA, state.fileObjB] = [state.fileObjB, state.fileObjA];
+        [state.hasFileA, state.hasFileB] = [state.hasFileB, state.hasFileA];
+        el.textareaA.value = state.textA;
+        el.textareaB.value = state.textB;
+        const tmpMeta = el.metaA.textContent;
+        el.metaA.textContent = el.metaB.textContent;
+        el.metaB.textContent = tmpMeta;
+        updateMetaDisplay();
+        runComparison();
+        showToast('已互換原版本 A 與新版本 B', 'info');
+      });
+
+      // 全部清空
+      document.getElementById('btn-clear-all').addEventListener('click', () => {
+        state.textA = ''; state.textB = '';
+        state.workbookA = null; state.workbookB = null;
+        state.fileObjA = null; state.fileObjB = null;
+        state.hasFileA = false; state.hasFileB = false;
+        state.fileNameA = '原版本 A (手動輸入)'; state.fileNameB = '新版本 B (手動輸入)';
+        state.searchQuery = ''; state.reviewedKeys.clear();
+        state.excel.sheetsDiff = []; state.excel.activeSheet = '';
+        el.searchInput.value = ''; el.textareaA.value = ''; el.textareaB.value = '';
+        el.metaA.textContent = ''; el.metaB.textContent = '';
+        updateMetaDisplay();
+        runComparison();
+        showToast('已清空所有內容', 'info');
+      });
+
+      // 收合輸入區 (桌機)
+      document.getElementById('btn-toggle-input').addEventListener('click', () => {
+        state.inputCollapsed = !state.inputCollapsed;
+        el.inputGrid.classList.toggle('hidden', state.inputCollapsed);
+        document.getElementById('toggle-input-label').textContent = state.inputCollapsed ? '展開輸入區' : '收合輸入區';
+        document.getElementById('toggle-input-icon').classList.toggle('rotate-180', state.inputCollapsed);
+      });
+
+      // 引擎切換 (文字比對 vs Excel 表格)
+      document.querySelectorAll('.engine-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const next = btn.getAttribute('data-engine');
+          if (next === state.compareEngine) return;
+          state.compareEngine = next;
+          syncEngineButtons();
+          runComparison();
+        });
+      });
+
+      // Excel 子工具列控制
+      el.excelKeySelect.addEventListener('change', (e) => {
+        state.excel.keyColName = e.target.value;
+        runExcelDiff();
+      });
+      el.excelHeaderSelect.addEventListener('change', (e) => {
+        state.excel.headerRowIdx = Number(e.target.value);
+        state.excel.keyColName = '__AUTO__';
+        runExcelDiff();
+      });
+      el.btnExcelOnlyCols.addEventListener('click', () => {
+        state.excel.onlyChangedCols = !state.excel.onlyChangedCols;
+        const active = state.excel.sheetsDiff.find(s => s.name === state.excel.activeSheet);
+        if (active) renderExcelToolbar(active);
+        renderExcelDiffViewport();
+      });
+      document.querySelectorAll('.excel-layout-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          state.excel.mobileLayout = btn.getAttribute('data-excel-layout');
+          syncEngineButtons();
+          renderExcelDiffViewport();
+        });
+      });
+
+      // 文字模式檢視切換
+      document.querySelectorAll('.view-mode-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          state.viewMode = btn.getAttribute('data-view-mode');
+          syncViewModeButtons();
+          renderActiveView();
+        });
+      });
+
+      // 僅看差異膠囊
+      document.getElementById('btn-only-diffs-chip').addEventListener('click', () => {
+        state.onlyDiffs = !state.onlyDiffs;
+        state.expandedGroups.clear();
+        syncOptionCheckboxes();
+        renderActiveView();
+      });
+
+      // 所有 data-opt 設定同步
+      document.querySelectorAll('[data-opt]').forEach((cb) => {
+        cb.addEventListener('change', (e) => {
+          const key = cb.getAttribute('data-opt');
+          state[key] = e.target.checked;
+          syncOptionCheckboxes();
+
+          if (key === 'wordWrap' || key === 'showNumDelta') {
+            renderActiveView();
+          } else if (key === 'keepPdfPageMarkers') {
+            if (state.fileObjA && state.fileObjA.name.toLowerCase().endsWith('.pdf')) handleFileUpload(state.fileObjA, 'A', true);
+            if (state.fileObjB && state.fileObjB.name.toLowerCase().endsWith('.pdf')) handleFileUpload(state.fileObjB, 'B', true);
+            showToast(state.keepPdfPageMarkers ? '已啟用 PDF 頁碼標記' : '已關閉 PDF 頁碼標記', 'info');
+          } else {
+            runComparison();
+          }
+        });
+      });
+
+      document.querySelectorAll('.font-size-btn').forEach((btn) => {
+        btn.addEventListener('click', () => syncFontSize(btn.getAttribute('data-font-size')));
+      });
+
+      document.querySelectorAll('.hunk-filter-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          state.hunkFilter = btn.getAttribute('data-hunk-filter');
+          document.querySelectorAll('.hunk-filter-btn').forEach((b) => {
+            const active = b.getAttribute('data-hunk-filter') === state.hunkFilter;
+            b.classList.toggle('bg-white', active);
+            b.classList.toggle('text-slate-800', active);
+            b.classList.toggle('font-semibold', active);
+            b.classList.toggle('shadow-sm', active);
+            b.classList.toggle('text-slate-600', !active);
+            b.classList.toggle('font-medium', !active);
+          });
+          renderChangesList();
+        });
+      });
+
+      // 差異搜尋
+      const debouncedSearch = debounce(() => applySearchHighlight(), 160);
+      el.searchInput.addEventListener('input', (e) => { state.searchQuery = e.target.value; debouncedSearch(); });
+      el.searchInput.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && state.searchHits.length > 0) {
+          e.preventDefault();
+          jumpToSearchHit(state.searchHitIdx + (e.shiftKey ? -1 : 1));
+        }
+      });
+      el.btnSearchNext.addEventListener('click', () => jumpToSearchHit(state.searchHitIdx + 1));
+      el.btnSearchClear.addEventListener('click', () => { state.searchQuery = ''; el.searchInput.value = ''; applySearchHighlight(); });
+
+      // 差異跳轉與側欄
+      document.getElementById('btn-prev-hunk').addEventListener('click', () => jumpToHunk(state.currentHunkIdx - 1));
+      document.getElementById('btn-next-hunk').addEventListener('click', () => jumpToHunk(state.currentHunkIdx + 1));
+      document.getElementById('btn-toggle-sidebar').addEventListener('click', () => { state.sidebarOpen = !state.sidebarOpen; applyResponsiveLayout(); });
+      document.getElementById('btn-close-sidebar').addEventListener('click', () => { state.sidebarOpen = false; applyResponsiveLayout(); });
+
+      // 統一匯出動作
+      document.querySelectorAll('[data-action]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const act = btn.getAttribute('data-action');
+          if (act === 'export-xlsx') exportExcelReport();
+          else if (act === 'copy-summary') copySummary();
+          else if (act === 'export-md') exportMarkdown();
+          else if (act === 'export-html') exportHtmlReport();
+          else if (act === 'print') triggerPrint();
+        });
+      });
+
+      // 手機分頁與 A/B 切換
+      el.mobileSideA.addEventListener('click', () => switchMobileInputSide('A'));
+      el.mobileSideB.addEventListener('click', () => switchMobileInputSide('B'));
+      document.getElementById('btn-mobile-go-diff').addEventListener('click', () => switchMobileTab('diff'));
+      document.querySelectorAll('.mobile-tab-btn').forEach((btn) => {
+        btn.addEventListener('click', () => switchMobileTab(btn.getAttribute('data-mobile-tab')));
+      });
+
+      // 快捷鍵說明
+      document.getElementById('btn-shortcuts').addEventListener('click', () => el.shortcutsModal.classList.remove('hidden'));
+      document.getElementById('btn-close-shortcuts').addEventListener('click', () => el.shortcutsModal.classList.add('hidden'));
+      el.shortcutsModal.addEventListener('click', (e) => { if (e.target === el.shortcutsModal) el.shortcutsModal.classList.add('hidden'); });
+
+      document.addEventListener('keydown', (e) => {
+        if (e.altKey && e.key === 'ArrowDown') { e.preventDefault(); jumpToHunk(state.currentHunkIdx + 1); }
+        else if (e.altKey && e.key === 'ArrowUp') { e.preventDefault(); jumpToHunk(state.currentHunkIdx - 1); }
+        else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+          e.preventDefault();
+          if (window.innerWidth < 768) switchMobileTab('diff');
+          el.searchInput.focus(); el.searchInput.select();
+        } else if (e.key === 'Escape') {
+          el.shortcutsModal.classList.add('hidden');
+          el.sampleDropdown.classList.add('hidden');
+          el.settingsPopover.classList.add('hidden');
+          if (document.activeElement === el.searchInput && state.searchQuery) {
+            state.searchQuery = ''; el.searchInput.value = ''; applySearchHighlight();
+          }
+        }
+      });
+
+      window.addEventListener('resize', applyResponsiveLayout);
+
+      // =========================================
+      // 初始化
+      // =========================================
+      syncEngineButtons();
+      syncViewModeButtons();
+      syncFontSize('md');
+      syncOptionCheckboxes();
+      updateMetaDisplay();
+      updateInputCounts();
+      renderEmptyState();
+      updateHunkIndicator();
+      applyResponsiveLayout();
+    })();
+  </script>
+</body>
+</html>
